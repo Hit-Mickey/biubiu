@@ -14,6 +14,7 @@ pub mod lyrics;
 pub mod media_server;
 #[cfg(desktop)]
 pub mod migration;
+mod mpv;
 mod play_report;
 #[cfg(desktop)]
 pub mod shortcut;
@@ -78,9 +79,6 @@ pub fn run() {
             commands::playlist_revision,
             commands::playlist_entry,
             commands::sqlite_playlists_commit,
-            commands::sqlite_history_get_all,
-            commands::sqlite_history_add,
-            commands::sqlite_history_replace,
             #[cfg(desktop)]
             commands::dialog_select_directory,
             #[cfg(target_os = "android")]

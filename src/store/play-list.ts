@@ -6,6 +6,8 @@ import { createJSONStorage, persist, type StorageValue } from "zustand/middlewar
 import { immer } from "zustand/middleware/immer";
 import { shallow } from "zustand/shallow";
 
+import type { WebDavList } from "@shared/webdav";
+
 import { isTauriRuntime } from "@/bridge/env";
 import {
   NativeAudioAdapter,
@@ -24,7 +26,7 @@ import { getWebInterfaceView } from "@/service/web-interface-view";
 import { webDavMediaUrl } from "@shared/webdav";
 
 import { usePlayProgress } from "./play-progress";
-import { useSettings } from "./settings";
+import { reconcileWebDavQueue } from "./webdav-queue";
 
 export type PlayDataType = "mv" | "audio";
 type PlaySource = "local" | "online" | "webdav";
@@ -297,8 +299,7 @@ const createAudio = (): HTMLAudioElement => {
 
 export const audio = createAudio();
 
-// A persisted queue may outlive both the audio cache and the loopback server.
-// Only the list and track IDs are stable across application sessions.
+// Never reuse a cached path or a previous session's loopback URL.
 function playbackUrl(item: PlayData) {
   if (item.source === "webdav" && item.webDavListId) return webDavMediaUrl("audio", item.webDavListId, item.id);
   return item.audioUrl;
@@ -306,6 +307,35 @@ function playbackUrl(item: PlayData) {
 let suppressNativeTrackSwitch = false;
 let nativeQueueSyncTimer: number | undefined;
 let nativeTrackEventUnlisten: (() => void) | undefined;
+
+async function readWebDavLists() {
+  if (!window.electron?.getWebDavLibrary || !usePlayList.getState().list.some(item => item.source === "webdav")) return;
+  try {
+    // Read the local index only. Do not start a remote scan during startup.
+    return (await window.electron.getWebDavLibrary()).lists;
+  } catch {
+    log.warn("读取 WebDAV 索引失败，暂时保留原播放队列");
+  }
+}
+
+export function syncWebDavQueue(lists: WebDavList[], failedSrc?: string) {
+  const state = usePlayList.getState();
+  const patch = reconcileWebDavQueue(state, lists);
+  if (!patch) return;
+  const changed = patch.playId !== state.playId;
+  // A refresh must not replace the source of a running or pending decoder.
+  if (changed && audio.src && audio.src !== failedSrc) return;
+  const current = changed ? patch.list.find(item => item.id === patch.playId) : undefined;
+  const previous = suppressNativeTrackSwitch;
+  suppressNativeTrackSwitch = true;
+  try {
+    usePlayList.setState({ ...patch, duration: current?.duration ?? state.duration });
+  } finally {
+    suppressNativeTrackSwitch = previous;
+  }
+  if (current) updateMediaSession({ title: current.title, artist: current.ownerName, cover: current.cover });
+  return current;
+}
 
 function scheduleNativeQueueSync() {
   if (!isTauriRuntime()) return;
@@ -361,17 +391,44 @@ export function pauseForSleep() {
   if (usePlayList.getState().isPlaying) usePlayList.setState({ isPlaying: false });
 }
 
-const playAudioSafely = async () => {
+let playAttempt = 0;
+const playAudioSafely = async (allowRepair = true): Promise<void> => {
   if (pausedForSleep) return;
   const src = audio.src;
+  const attempt = ++playAttempt;
   try {
     await audio.play();
   } catch (error) {
-    if (pausedForSleep || audio.src !== src) return;
+    if (pausedForSleep || audio.src !== src || attempt !== playAttempt) return;
     if ((error as DOMException)?.name === "NotSupportedError") {
-      if (usePlayList.getState().getPlayItem()?.source === "webdav") {
+      const item = usePlayList.getState().getPlayItem();
+      if (item?.source === "webdav") {
+        const message = (error as DOMException).message ?? "";
+        const missing = message.includes("未找到 WebDAV 歌曲");
+        if (missing && allowRepair) {
+          const lists = await readWebDavLists();
+          if (
+            pausedForSleep ||
+            audio.src !== src ||
+            attempt !== playAttempt ||
+            usePlayList.getState().playId !== item.id
+          )
+            return;
+          const recovered = lists && syncWebDavQueue(lists, src);
+          const url = recovered && playbackUrl(recovered);
+          if (recovered && url) {
+            const position = audio.currentTime;
+            audio.src = url;
+            if (position > 0) audio.currentTime = position;
+            void updateWebDavPlaybackInfo(recovered);
+            return playAudioSafely(false);
+          }
+        }
         usePlayList.setState({ isPlaying: false });
-        toastError("无法播放 WebDAV 歌曲，请检查远程文件和连接设置");
+        if (missing) toastError("这条播放记录已失效，请从远程列表重新选择歌曲");
+        else if (message.includes("未找到对应的 WebDAV 列表")) toastError("找不到这首歌所属的 WebDAV 列表");
+        else if (message.includes("音频加载超时")) toastError("WebDAV 音频加载超时，请稍后重试");
+        else toastError("无法播放 WebDAV 歌曲，请检查远程文件和连接设置");
         return;
       }
       const refreshed = await refreshCurrentAudioSource();
@@ -389,17 +446,6 @@ const playAudioSafely = async () => {
     handlePlayError(error);
   }
 };
-
-function recordCompletion(track?: PlayData) {
-  if (isTauriRuntime() || !track || !useSettings.getState().recordLocalHistory) return;
-  const duration = audio.duration;
-  void import("./listening-history")
-    .then(({ completedTrack, saveCompletion }) => {
-      const entry = completedTrack(track, duration);
-      if (entry) return saveCompletion(entry);
-    })
-    .catch(error => log.warn("无法保存本机听歌记录", error));
-}
 
 const getPlaybackPosition = () => (audio.src ? audio.currentTime : usePlayProgress.getState().currentTime);
 
@@ -595,16 +641,30 @@ export const usePlayList = create<State & Action>()(
                     ],
                   });
                 }
-                const savedTrack = get().list.find(item => item.id === resume?.playId);
+                let savedTrack = get().list.find(item => item.id === resume?.playId);
+                // The queue can already be repaired while the last native resume record
+                // still points at the old ID (e.g. exit before the first play).
+                if (!savedTrack && resume?.webDavListId) {
+                  const selected = get().getPlayItem();
+                  if (
+                    selected?.source === "webdav" &&
+                    selected.webDavListId === resume.webDavListId &&
+                    selected.title === resume.title &&
+                    selected.duration &&
+                    resume.duration &&
+                    Math.abs(selected.duration - resume.duration) <= 0.5
+                  )
+                    savedTrack = selected;
+                }
                 if (resume?.playId && savedTrack) {
                   suppressNativeTrackSwitch = true;
                   try {
                     const duration =
-                      savedTrack.duration || (get().playId === resume.playId ? get().duration : undefined);
+                      savedTrack.duration || (get().playId === savedTrack.id ? get().duration : undefined);
                     const position =
                       resume.position >= 0 && (!duration || resume.position < duration) ? resume.position : 0;
                     set({
-                      playId: resume.playId,
+                      playId: savedTrack.id,
                       duration,
                       volume: resume.volume,
                       isMuted: resume.isMuted,
@@ -656,6 +716,11 @@ export const usePlayList = create<State & Action>()(
               }
             }
 
+            if (!hydratedFromBackend) {
+              const lists = await readWebDavLists();
+              if (lists) syncWebDavQueue(lists);
+            }
+
             audio.volume = get().volume;
             audio.muted = get().isMuted;
             audio.defaultPlaybackRate = get().rate;
@@ -670,22 +735,8 @@ export const usePlayList = create<State & Action>()(
               }
             };
 
-            let previousLoopId: string | undefined;
-            let previousLoopTime = 0;
             audio.ontimeupdate = () => {
               const currentTime = Math.round(audio.currentTime * 100) / 100;
-              // Browsers wrap a looping element without firing ended.
-              if (audio.loop && useSettings.getState().recordLocalHistory) {
-                if (
-                  previousLoopId === get().playId &&
-                  previousLoopTime > currentTime &&
-                  previousLoopTime >= audio.duration - 0.6 &&
-                  currentTime < 0.6
-                )
-                  recordCompletion(get().getPlayItem());
-                previousLoopId = get().playId;
-                previousLoopTime = currentTime;
-              } else previousLoopId = undefined;
               usePlayProgress.getState().setCurrentTime(currentTime);
               const playItem = get().getPlayItem?.();
               if (shouldReportPlayRecord(playItem)) {
@@ -733,7 +784,6 @@ export const usePlayList = create<State & Action>()(
             };
 
             audio.onended = () => {
-              recordCompletion(get().getPlayItem());
               if (pausedForSleep || get().playMode === PlayMode.Single) {
                 return;
               }

@@ -2,7 +2,6 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { mediaHost, sampleMirror, selectMirror, streamCandidates } from "@/common/utils/audio-cdn";
 import { parseBackup } from "@/pages/settings/library-backup";
-import { completedTrack, historyLimit, listeningDate, listeningSummary, parseHistory } from "@/store/listening-history";
 import { cancelSleepTimer, setSleepTimer, useSleepTimer } from "@/store/sleep-timer";
 import { backupFormat, backupNamePattern } from "@shared/desktop-backup";
 
@@ -11,7 +10,6 @@ const backup = {
   version: 1,
   settings: {},
   playlists: { version: 1, playlists: [] },
-  history: [],
   queue: [],
 };
 afterEach(() => {
@@ -82,29 +80,6 @@ describe("桌面曲库工具", () => {
     expect(cancel).toHaveBeenCalledOnce();
     expect(fetchMock.mock.calls[0][1]).toMatchObject({ credentials: "omit", headers: { Range: "bytes=0-131071" } });
   });
-  it("统计按稳定曲目键和本地日期汇总，不存媒体地址", () => {
-    const row = completedTrack(
-      {
-        id: "temp",
-        bvid: "BV1234567890",
-        cid: "11",
-        type: "mv",
-        title: "演唱会",
-        pageTitle: "第一首",
-        audioUrl: "https://signed.test/token",
-      },
-      3.9,
-      new Date(2026, 0, 5, 23).getTime(),
-    )!;
-    expect(row.title).toBe("第一首");
-    expect(row).not.toHaveProperty("audioUrl");
-    const summary = listeningSummary([row, { ...row, key: "BV1234567890:22" }, row]);
-    expect(summary.seconds).toBe(12);
-    expect(summary.days.get(listeningDate(row.at))).toBe(3);
-    expect(summary.top.map(t => t.count)).toEqual([2, 1]);
-    expect(() => parseHistory(Array(historyLimit + 1))).toThrow();
-    expect(() => parseHistory([{ ...row, seconds: -1 }])).toThrow();
-  });
   it("备份保留重复曲目与顺序，忽略 URL、凭据以及机器路径", () => {
     const track = {
       type: "mv",
@@ -128,7 +103,7 @@ describe("桌面曲库工具", () => {
   it("恢复前拒绝错误版本、缺失数据或无效曲目", () => {
     for (const data of [
       { ...backup, version: 2 },
-      { ...backup, history: null },
+      { ...backup, playlists: null },
       { ...backup, queue: [{ type: "audio", source: "local", id: "file:///outside", title: "x" }] },
     ])
       expect(() => parseBackup(JSON.stringify(data))).toThrow();

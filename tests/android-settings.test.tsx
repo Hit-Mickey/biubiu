@@ -14,9 +14,6 @@ vi.mock("@/pages/settings/menu-settings", () => ({
 vi.mock("@/pages/settings/shortcut-settings", () => ({
   default: () => <div data-testid="shortcut-panel">快捷键设置内容</div>,
 }));
-vi.mock("@/pages/settings/listening-history", () => ({
-  default: () => <div data-testid="records-panel">听歌统计内容</div>,
-}));
 vi.mock("@/pages/settings/backup-panel", () => ({
   default: () => <div data-testid="backups-panel">数据备份内容</div>,
 }));
@@ -113,15 +110,8 @@ describe("Android 设置页标签与横滑容器结构", () => {
     expect(host.querySelector('[data-testid="proxy-panel"]')).not.toBeNull();
 
     await pressTab(tabs.find(tab => tab.textContent?.trim() === "曲库与备份"));
-    const libraryTabList = host.querySelector<HTMLElement>('[role="tablist"][aria-label="曲库工具"]');
-    expect(libraryTabList).not.toBeNull();
-    expect(libraryTabList?.classList.contains("settings-tab-list")).toBe(true);
-    expect(libraryTabList?.parentElement?.classList.contains("settings-tab-row")).toBe(true);
-
-    const innerPanel = libraryTabList?.parentElement?.nextElementSibling;
-    expect(innerPanel?.getAttribute("role")).toBe("tabpanel");
-    expect(innerPanel?.classList.contains("settings-panel")).toBe(true);
-    expect(libraryTabList?.parentElement?.contains(innerPanel!)).toBe(false);
+    expect(host.querySelector('[data-testid="backups-panel"]')).not.toBeNull();
+    expect(host.querySelectorAll('[role="tablist"]')).toHaveLength(1);
   });
 
   it("keeps 快捷键设置 tab and content on desktop", async () => {
@@ -140,6 +130,9 @@ describe("Android 设置页标签与横滑容器结构", () => {
 
     await pressTab(tabs.find(tab => tab.textContent?.trim() === "快捷键设置"));
     expect(host.querySelector('[data-testid="shortcut-panel"]')).not.toBeNull();
+    await pressTab(tabs.find(tab => tab.textContent?.trim() === "曲库与备份"));
+    expect(host.querySelector('[data-testid="backups-panel"]')).not.toBeNull();
+    expect(host.querySelectorAll('[role="tablist"]')).toHaveLength(1);
   });
 
   it("scopes Android horizontal tab scroll rules to settings-tab-row/settings-tab-list without broad tablist override", () => {

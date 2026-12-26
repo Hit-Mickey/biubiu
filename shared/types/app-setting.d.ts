@@ -37,7 +37,6 @@ interface AppSettings {
     collected: boolean;
   };
   reportPlayHistory: boolean;
-  recordLocalHistory: boolean;
   preferredAudioHost: string;
   lyricSearchSource: LyricSearchSource;
   /** 本地音乐目录列表 */

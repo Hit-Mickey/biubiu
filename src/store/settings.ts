@@ -83,7 +83,6 @@ export const useSettings = create<AppSettings & SettingsActions>()(
           sideMenuWidth: state.sideMenuWidth,
           sideMenuCollectionFolded: state.sideMenuCollectionFolded,
           reportPlayHistory: state.reportPlayHistory,
-          recordLocalHistory: state.recordLocalHistory,
           preferredAudioHost: state.preferredAudioHost,
           lyricSearchSource: state.lyricSearchSource,
           localMusicDirs: state.localMusicDirs,

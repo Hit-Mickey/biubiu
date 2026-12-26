@@ -16,6 +16,7 @@ val tauriProperties = Properties().apply {
 
 android {
     sourceSets["main"].jniLibs.srcDir("../ffmpeg")
+    sourceSets["main"].jniLibs.srcDir("../mpv")
     packaging.jniLibs.useLegacyPackaging = true
     compileSdk = 37
     namespace = "com.hitmickey.biubiu"

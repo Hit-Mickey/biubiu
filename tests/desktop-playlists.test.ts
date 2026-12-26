@@ -85,6 +85,26 @@ describe("desktop playlist repository", () => {
     expect((await readPlaylistPage(c)).tracks).toEqual([au(8)]);
   });
 
+  it("exports only current library data and ignores retired fields in older backups", async () => {
+    const { createBackup, parseBackup, restoreBackup } = await import("@/pages/settings/library-backup");
+    await savePlaylist({ name: "歌单", items: [au(1)] });
+    const exported = JSON.parse(await createBackup()) as Record<string, unknown>;
+    expect(Object.keys(exported).sort()).toEqual(["createdAt", "format", "playlists", "queue", "settings", "version"]);
+    const current = parseBackup(JSON.stringify(exported));
+    expect(current.playlists.playlists).toHaveLength(1);
+    const legacy = parseBackup(JSON.stringify({ ...exported, history: [{ at: 123, title: "旧数据" }] }));
+    expect(legacy).toEqual(current);
+    records.clear();
+    vi.stubGlobal("electron", { setStore: vi.fn() });
+    try {
+      await restoreBackup(legacy);
+      expect((await readPlaylistPage()).tracks).toEqual([au(1)]);
+      expect(parseBackup(await createBackup())).toEqual(current);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
   it("round-trips a versioned, whitelisted backup; invalid references/version/track never replace current data", async () => {
     const id = await savePlaylist({
       name: "歌单",

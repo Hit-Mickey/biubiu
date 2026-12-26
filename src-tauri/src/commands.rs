@@ -32,7 +32,7 @@ use crate::lyrics::{
 #[cfg(desktop)]
 use crate::shortcut;
 use crate::state::{AppState, ProxySettings};
-use crate::storage::{ListeningEntry, PlaylistOp};
+use crate::storage::PlaylistOp;
 use crate::thumbar;
 use crate::updater::{self, CheckAppUpdateResult};
 use crate::webdav::library::{
@@ -108,32 +108,6 @@ pub fn sqlite_playlists_commit(
     revision: u64,
 ) -> Result<bool, String> {
     state.storage.sqlite_playlists_commit(ops, Some(revision))
-}
-
-#[tauri::command]
-pub fn sqlite_history_get_all(
-    state: State<'_, Arc<AppState>>,
-    limit: usize,
-) -> Result<Vec<ListeningEntry>, String> {
-    state.storage.sqlite_history_get_all(limit)
-}
-
-#[tauri::command]
-pub fn sqlite_history_add(
-    state: State<'_, Arc<AppState>>,
-    entry: ListeningEntry,
-    limit: usize,
-) -> Result<(), String> {
-    state.storage.sqlite_history_add(entry, limit)
-}
-
-#[tauri::command]
-pub fn sqlite_history_replace(
-    state: State<'_, Arc<AppState>>,
-    entries: Vec<ListeningEntry>,
-    limit: usize,
-) -> Result<(), String> {
-    state.storage.sqlite_history_replace(entries, limit)
 }
 
 // ======================== Dialog, Shell, Font, Log ========================

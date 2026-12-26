@@ -2,6 +2,7 @@
   "bundle": {
     "targets": ["app", "dmg"],
     "resources": {
+      "resources/mpv/": "resources/mpv/",
       "resources/ffmpeg/ffmpeg-mac": "resources/ffmpeg/ffmpeg-mac"
     },
     "macOS": {

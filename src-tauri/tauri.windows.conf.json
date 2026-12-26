@@ -9,6 +9,7 @@
       }
     },
     "resources": {
+      "resources/mpv/": "resources/mpv/",
       "resources/ffmpeg/ffmpeg.exe": "resources/ffmpeg/ffmpeg.exe",
       "icons/tray.ico": "icons/tray.ico",
       "icons/prev.png": "icons/prev.png",

@@ -15,6 +15,9 @@ node_modules/
 *.keystore
 /src-tauri/resources/ffmpeg/ffmpeg-linux
 /src-tauri/resources/ffmpeg/ffmpeg-mac
+/src-tauri/resources/mpv/*.dll
+/src-tauri/resources/mpv/*.dylib
+/src-tauri/resources/mpv/LICENSE.LGPL
 /dist/
 build/Release/
 

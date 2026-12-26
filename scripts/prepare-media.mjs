@@ -1,6 +1,10 @@
 import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 
+import { prepareDesktopMpv } from "./prepare-mpv.mjs";
+
+prepareDesktopMpv();
+
 // Windows ships the reproducible binary. Build for the host architecture on Unix.
 if (process.platform !== "win32") {
   const name = process.platform === "darwin" ? "ffmpeg-mac" : "ffmpeg-linux";

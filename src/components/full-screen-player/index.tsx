@@ -35,6 +35,7 @@ import WindowAction from "../window-action";
 import GlassBackground from "./background";
 import { useGlassmorphism } from "./glassmorphism";
 import FullScreenPlayerSettingsPanel from "./settings-panel";
+import { usePlayerVisibility } from "./use-player-visibility";
 
 const PageList = lazy(() => import("./page-list"));
 const platform = window.electron.getPlatform();
@@ -74,16 +75,25 @@ const FullScreenPlayer = ({ lyrics }: { lyrics: TrackLyrics }) => {
   const [windowWidth, setWindowWidth] = useState(typeof window !== "undefined" ? window.innerWidth : 1000);
   const [windowHeight, setWindowHeight] = useState(typeof window !== "undefined" ? window.innerHeight : 800);
   const [isPageListOpen, setIsPageListOpen] = useState(false);
-  const [isUiVisible, setIsUiVisible] = useState(true);
   const [isSettingsOpen, setIsSettingsOpen] = useState(false);
   const [isDesktopLyricsMenuOpen, setIsDesktopLyricsMenuOpen] = useState(false);
+  const [isVolumeOpen, setIsVolumeOpen] = useState(false);
+  const isOverlayOpen = useModalStore(s => s.isPlayListDrawerOpen || s.isPlaybackLinesOpen);
+  const { visible: isUiVisible, activityProps } = usePlayerVisibility(
+    isOpen,
+    isSettingsOpen ||
+      isDesktopLyricsMenuOpen ||
+      isVolumeOpen ||
+      isOverlayOpen ||
+      (isPageListOpen && !!playItem?.hasMultiPart),
+    platform,
+  );
   const [firstOpenFinished, setFirstOpenFinished] = useState(false);
   const [playerContent, setPlayerContent] = useState<HTMLDivElement | null>(null);
   const controlsRef = useRef<HTMLDivElement>(null);
   const [controlsHeight, setControlsHeight] = useState(80);
 
   const pageListRef = useRef<HTMLDivElement>(null);
-  const hideUiTimeoutRef = useRef<number | null>(null);
 
   useClickAway(() => {
     if (isPageListOpen) {
@@ -107,46 +117,12 @@ const FullScreenPlayer = ({ lyrics }: { lyrics: TrackLyrics }) => {
   }, [isOpen]);
 
   useEffect(() => {
-    if (!isOpen) return;
-    setIsUiVisible(true);
+    if (isOpen) return;
+    setIsPageListOpen(false);
+    setIsSettingsOpen(false);
+    setIsVolumeOpen(false);
     setIsDesktopLyricsMenuOpen(false);
-    return () => {
-      if (hideUiTimeoutRef.current !== null) {
-        window.clearTimeout(hideUiTimeoutRef.current);
-        hideUiTimeoutRef.current = null;
-      }
-    };
   }, [isOpen]);
-
-  useEffect(() => {
-    if (!isUiVisible && isSettingsOpen) {
-      setIsSettingsOpen(false);
-    }
-  }, [isUiVisible, isSettingsOpen]);
-
-  const handleMouseEnter = () => {
-    if (hideUiTimeoutRef.current) {
-      window.clearTimeout(hideUiTimeoutRef.current);
-      hideUiTimeoutRef.current = null;
-    }
-    if (!isUiVisible) {
-      setIsUiVisible(true);
-    }
-  };
-
-  const scheduleHideUi = (delay: number) => {
-    if (platform === "android" || isSettingsOpen || isDesktopLyricsMenuOpen) return;
-    if (hideUiTimeoutRef.current) {
-      window.clearTimeout(hideUiTimeoutRef.current);
-    }
-    hideUiTimeoutRef.current = window.setTimeout(() => {
-      setIsUiVisible(false);
-    }, delay);
-  };
-
-  const handleMouseLeave = () => {
-    scheduleHideUi(3000);
-  };
 
   const reduceMotion = !!useReducedMotion();
   const showMedia = firstOpenFinished || reduceMotion;
@@ -200,13 +176,7 @@ const FullScreenPlayer = ({ lyrics }: { lyrics: TrackLyrics }) => {
     <>
       <PlaybackLinesButton className={toolClass} />
       {platform !== "android" && (
-        <DesktopLyricsButton
-          className={toolClass}
-          onOpenChange={open => {
-            setIsDesktopLyricsMenuOpen(open);
-            if (open) handleMouseEnter();
-          }}
-        />
+        <DesktopLyricsButton className={toolClass} onOpenChange={setIsDesktopLyricsMenuOpen} />
       )}
     </>
   );
@@ -247,20 +217,14 @@ const FullScreenPlayer = ({ lyrics }: { lyrics: TrackLyrics }) => {
           ) : (
             <DrawerBody
               className="group/player relative flex flex-row gap-0 overflow-hidden bg-transparent p-0"
-              onMouseEnter={handleMouseEnter}
-              onMouseLeave={handleMouseLeave}
-              onMouseMove={() => {
-                if (!isUiVisible) {
-                  setIsUiVisible(true);
-                }
-                scheduleHideUi(3000);
-              }}
+              {...activityProps}
             >
               {!showBlurredBackground && (
                 <div aria-hidden className="absolute inset-0 -z-10" style={{ backgroundColor: backgroundColor }} />
               )}
               {showBlurredBackground && <GlassBackground {...covers} fallback={fallback} transitionMs={transitionMs} />}
               <div
+                data-player-controls
                 className={`absolute top-0 right-0 z-20 flex w-full justify-between px-6 py-4 transition-opacity duration-200 ${isUiVisible ? "opacity-100" : "pointer-events-none opacity-0"}`}
               >
                 <div className="window-no-drag top-0 right-0 left-0 flex w-full max-w-2/5 items-center space-x-2">
@@ -271,16 +235,7 @@ const FullScreenPlayer = ({ lyrics }: { lyrics: TrackLyrics }) => {
                   <Popover
                     data-full-player-settings-overlay
                     isOpen={isSettingsOpen && isUiVisible}
-                    onOpenChange={open => {
-                      setIsSettingsOpen(open);
-                      if (open) {
-                        if (hideUiTimeoutRef.current) {
-                          window.clearTimeout(hideUiTimeoutRef.current);
-                          hideUiTimeoutRef.current = null;
-                        }
-                        setIsUiVisible(true);
-                      }
-                    }}
+                    onOpenChange={setIsSettingsOpen}
                     placement="bottom-start"
                   >
                     <PopoverTrigger>
@@ -371,6 +326,7 @@ const FullScreenPlayer = ({ lyrics }: { lyrics: TrackLyrics }) => {
 
               <div
                 ref={controlsRef}
+                data-player-controls
                 className={clsx(
                   "absolute inset-x-0 bottom-0 z-40 transform transition-transform duration-300 ease-out",
                   isUiVisible
@@ -387,7 +343,7 @@ const FullScreenPlayer = ({ lyrics }: { lyrics: TrackLyrics }) => {
                       <OpenPlaylistDrawerButton />
                       {isUiVisible && playerContent && (
                         <div className="absolute inset-y-0 left-full ml-4 flex items-center">
-                          <MusicVolume portalContainer={playerContent} />
+                          <MusicVolume portalContainer={playerContent} onOpenChange={setIsVolumeOpen} />
                         </div>
                       )}
                     </div>

@@ -3,6 +3,8 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { Popover, PopoverContent, Slider } from "@heroui/react";
 import { RiVolumeDownLine, RiVolumeMuteLine, RiVolumeUpLine } from "@remixicon/react";
 
+import { usePointerHold } from "@/common/hooks/use-pointer-hold";
+
 import IconButton from "../icon-button";
 
 interface Props {
@@ -11,18 +13,32 @@ interface Props {
   onStep: (delta: number) => void;
   onMute: () => void;
   portalContainer?: HTMLElement;
+  onOpenChange?: (open: boolean) => void;
   compact?: boolean;
 }
 
-export default function VolumeControl({ volume, onChange, onStep, onMute, portalContainer, compact }: Props) {
+export default function VolumeControl({
+  volume,
+  onChange,
+  onStep,
+  onMute,
+  portalContainer,
+  compact,
+  onOpenChange,
+}: Props) {
   const android = window.electron.getPlatform() === "android";
   const muted = volume === 0;
   const [open, setOpen] = useState(false);
+  const { held, onPointerDownCapture } = usePointerHold(open && !android);
+  const closeAfterRelease = useRef(false);
   const timer = useRef<number | undefined>(undefined);
   const buttonRef = useRef<HTMLButtonElement>(null!);
   const sliderRef = useRef<HTMLDivElement | null>(null);
 
-  const cancelTimer = useCallback(() => window.clearTimeout(timer.current), []);
+  const cancelTimer = useCallback(() => {
+    window.clearTimeout(timer.current);
+    closeAfterRelease.current = false;
+  }, []);
   const schedule = useCallback(
     (next: boolean, delay: number) => {
       cancelTimer();
@@ -31,17 +47,33 @@ export default function VolumeControl({ volume, onChange, onStep, onMute, portal
     [cancelTimer],
   );
 
+  useEffect(() => {
+    if (!open || !onOpenChange) return;
+    onOpenChange(true);
+    return () => onOpenChange(false);
+  }, [open, onOpenChange]);
+
+  useEffect(() => {
+    if (held) cancelTimer();
+    else if (closeAfterRelease.current) schedule(false, 400);
+  }, [held, cancelTimer, schedule]);
+
+  const leave = () => {
+    if (held) closeAfterRelease.current = true;
+    else schedule(false, 400);
+  };
+
   const onWheel = useCallback(
     (event: WheelEvent) => {
       event.preventDefault();
       const delta = event.deltaY > 0 ? -0.05 : 0.05;
-      const show = volume + delta > 0;
+      const show = !android || volume + delta > 0;
       onStep(delta);
       setOpen(show);
-      if (show) schedule(false, 3000);
+      if (android && show) schedule(false, 3000);
       else cancelTimer();
     },
-    [cancelTimer, onStep, schedule, volume],
+    [android, cancelTimer, onStep, schedule, volume],
   );
 
   const setSliderRef = useCallback(
@@ -88,7 +120,7 @@ export default function VolumeControl({ volume, onChange, onStep, onMute, portal
           if (open) cancelTimer();
           else schedule(true, 300);
         }}
-        onMouseLeave={android ? undefined : () => schedule(false, 400)}
+        onMouseLeave={android ? undefined : leave}
         onKeyDown={event => {
           if (event.key === "ArrowUp" || event.key === "ArrowDown") {
             event.preventDefault();
@@ -117,10 +149,11 @@ export default function VolumeControl({ volume, onChange, onStep, onMute, portal
         aria-label="音量调节"
         className="p-0"
         onMouseEnter={cancelTimer}
-        onMouseLeave={android ? undefined : () => schedule(false, 400)}
+        onMouseLeave={android ? undefined : leave}
       >
         <div
           ref={setSliderRef}
+          onPointerDownCapture={onPointerDownCapture}
           className={
             android
               ? "flex w-48 items-center gap-2 p-2"

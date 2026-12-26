@@ -70,10 +70,8 @@ export function App() {
     void timer
       .then(() => invoke<number>("sleep_timer_get"))
       .then(value => useSleepTimer.setState({ deadline: value || null }));
-    const history = listen("history://changed", () => window.dispatchEvent(new Event("biubiu:listening-history")));
     return () => {
       void timer.then(off => off());
-      void history.then(off => off());
     };
   }, []);
 

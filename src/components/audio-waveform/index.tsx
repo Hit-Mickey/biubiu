@@ -66,7 +66,9 @@ const AudioWaveform = ({ width = 56, height = 56, barCount = 40, barColor = "cur
       const empty = new Uint8Array(barCount);
       drawBars(empty, empty.length);
 
-      setNativeFftEnabled(true);
+      const syncVisibility = () => setNativeFftEnabled(!document.hidden);
+      syncVisibility();
+      document.addEventListener("visibilitychange", syncVisibility);
       void subscribeNativeFft(bars => {
         if (!active) return;
         drawBars(bars, bars.length);
@@ -77,6 +79,7 @@ const AudioWaveform = ({ width = 56, height = 56, barCount = 40, barColor = "cur
 
       return () => {
         active = false;
+        document.removeEventListener("visibilitychange", syncVisibility);
         unlisten?.();
         setNativeFftEnabled(false);
       };

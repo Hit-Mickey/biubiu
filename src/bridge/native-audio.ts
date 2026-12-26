@@ -70,7 +70,7 @@ type AudioEventName =
   | "ended";
 
 /**
- * HTMLAudioElement-compatible proxy backed by the Rust native audio engine (symphonia + cpal + rustfft).
+ * HTMLAudioElement-compatible proxy backed by libmpv via Rust.
  * Keeps smooth 60fps interpolated `currentTime` locally between 200ms Rust progress ticks.
  */
 export class NativeAudioAdapter {

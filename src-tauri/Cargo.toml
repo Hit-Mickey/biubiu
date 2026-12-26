@@ -33,8 +33,7 @@ axum = "0.8"
 
 rusqlite = { version = "0.32", features = ["bundled"] }
 
-symphonia = { version = "0.5", features = ["all"] }
-cpal = "0.15"
+libloading = "0.8"
 rustfft = "6"
 lofty = "0.22"
 

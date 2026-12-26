@@ -4,7 +4,7 @@ use biubiu_lib::desktop_lyrics::{DesktopLyricsAppearancePatch, DesktopLyricsMana
 use biubiu_lib::local_music::read_local_lyrics;
 use biubiu_lib::lyrics::{assert_lyrics_key, update_track_lyrics};
 use biubiu_lib::shortcut::{merge_default_shortcut_settings, normalize_accelerator};
-use biubiu_lib::storage::{ListeningEntry, PlaylistOp, StorageManager};
+use biubiu_lib::storage::{PlaylistOp, StorageManager};
 use biubiu_lib::webdav::cache::WebDavCache;
 use biubiu_lib::webdav::client::{normalize_webdav_url, relative_folder, WebDavEntry};
 use biubiu_lib::webdav::crypto::{decrypt_secret, encrypt_secret};
@@ -258,7 +258,7 @@ fn local_lyrics_respects_root_sandbox_and_utf16le() {
 }
 
 #[test]
-fn storage_sqlite_playlists_history_and_lyrics_cache() {
+fn storage_sqlite_playlists_and_lyrics_cache() {
     let dir = temp_test_dir("biubiu-storage-test");
     let storage = Arc::new(StorageManager::new(dir.clone()).expect("init storage"));
 
@@ -299,25 +299,6 @@ fn storage_sqlite_playlists_history_and_lyrics_cache() {
         .expect("put playlist");
     let all = storage.sqlite_playlists_get_all().expect("get playlists");
     assert_eq!(all.get("p1").unwrap()["name"], "Favorites");
-
-    for i in 0..5 {
-        storage
-            .sqlite_history_add(
-                ListeningEntry {
-                    at: 1000 + i,
-                    key: format!("track-{i}"),
-                    title: format!("Song {i}"),
-                    source: "bilibili".to_string(),
-                    seconds: 180.0,
-                },
-                3,
-            )
-            .expect("add history");
-    }
-    let hist = storage.sqlite_history_get_all(10).expect("get history");
-    assert_eq!(hist.len(), 3);
-    assert_eq!(hist[0].key, "track-2");
-    assert_eq!(hist[2].key, "track-4");
 
     let dlm = DesktopLyricsManager::new(storage.clone());
     assert_eq!(dlm.get_state().appearance.color, "#ffffff");

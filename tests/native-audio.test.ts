@@ -36,6 +36,61 @@ afterEach(() => {
   invoke.mockReset();
 });
 
+it.each(["empty", "already repaired"])("restores a native WebDAV resume record with an %s queue", async queue => {
+  vi.resetModules();
+  vi.stubGlobal("__TAURI_INTERNALS__", {});
+  const track = { id: "new", title: "Song", artist: "Artist", duration: 120.02, hasCover: true };
+  const src = "biu-webdav://audio/list/new";
+  const resume = {
+    playId: "old",
+    webDavListId: "list",
+    title: "Song",
+    duration: 120,
+    position: 33,
+    volume: 0.6,
+    isMuted: false,
+    playMode: 1,
+    rate: 1,
+  };
+  vi.stubGlobal("electron", {
+    getWebDavLibrary: async () => ({ lists: [{ id: "list", tracks: [track] }] }),
+    getWebDavTrackMetadata: async () => track,
+    getStore: async () => undefined,
+  });
+  invoke.mockImplementation(async command => {
+    if (command === "audio_get_state") return { ...state(0, 0), isPlaying: false, src: "", duration: 0 };
+    if (command === "store_get") return resume;
+    if (command === "audio_play") return { ...state(1, 33), src };
+  });
+  localStorage.removeItem("play-current-time");
+  localStorage.removeItem("play-list-store");
+  if (queue === "already repaired") {
+    const list = [
+      { id: "new", source: "webdav", type: "audio", webDavListId: "list", title: "Song", duration: track.duration },
+    ];
+    localStorage.setItem("play-list-store", JSON.stringify({ version: 0, state: { list, playId: "new" } }));
+  }
+  try {
+    const { usePlayList } = await import("@/store/play-list");
+    const player = usePlayList.getState();
+    await player.init();
+    expect(player.getPlayItem()?.id).toBe("new");
+    expect(invoke.mock.calls.filter(([cmd]) => cmd === "audio_play")).toHaveLength(0);
+    await player.togglePlay();
+    expect(invoke).toHaveBeenCalledWith("audio_play", expect.objectContaining({ src, startSecs: 33 }));
+    expect(invoke.mock.calls.filter(([cmd]) => cmd === "audio_play")).toHaveLength(1);
+    expect(usePlayList.getState().isPlaying).toBe(true);
+    await vi.waitFor(() =>
+      expect(invoke).toHaveBeenCalledWith("audio_sync_queue", {
+        snapshot: expect.objectContaining({ playId: "new", list: [expect.objectContaining({ audioUrl: src })] }),
+      }),
+    );
+  } finally {
+    localStorage.removeItem("play-current-time");
+    localStorage.removeItem("play-list-store");
+  }
+});
+
 it("ignores late progress, errors and end notifications after a seek or a native track switch", async () => {
   vi.stubGlobal("__TAURI_INTERNALS__", {});
   vi.spyOn(performance, "now").mockReturnValue(10);

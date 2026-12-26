@@ -51,7 +51,7 @@ export default function BackupPanel() {
     <section className="min-w-0 space-y-3">
       <h2>曲库备份</h2>
       <p className="text-foreground-500 text-sm">
-        保存桌面歌单、队列、本机听歌记录和通用外观／播放设置，不含音频、账号、密码或机器路径。恢复本地或 WebDAV
+        保存桌面歌单、播放队列和通用外观与播放设置，不含音频、账号、密码或机器路径。恢复本地或 WebDAV
         曲目需保留原目录或连接。旧版设置 JSON 仍可在常规设置中导入。
       </p>
       <div className="flex min-w-0 flex-wrap items-center gap-2">
@@ -132,7 +132,7 @@ export default function BackupPanel() {
             onPress={() =>
               useModalStore.getState().onOpenConfirmModal({
                 title: "备份到 WebDAV？",
-                description: `将在「${targets.find(t => t.id === id)?.name}」的 BiuBiu-Backups/ 目录新建曲库备份，包括本机听歌记录。不会覆盖已有文件。`,
+                description: `将在「${targets.find(t => t.id === id)?.name}」的 BiuBiu-Backups/ 目录新建曲库备份，不会覆盖已有文件。`,
                 type: "primary",
                 confirmText: "确认上传",
                 onConfirm: async () => {
@@ -202,8 +202,8 @@ export default function BackupPanel() {
       {pending && (
         <div className="bg-default-100 min-w-0 space-y-2 rounded p-3">
           <p className="break-words">
-            将替换 {pending.playlists.playlists.length} 个歌单、{pending.queue.length} 首队列曲目、
-            {pending.history.length} 条听歌记录，并暂停当前播放。建议先导出现有曲库。
+            将暂停播放，替换 {pending.playlists.playlists.length} 个歌单、{pending.queue.length}{" "}
+            首队列曲目和通用设置。建议先导出现有曲库。
           </p>
           <div className="flex flex-wrap gap-2">
             <Button

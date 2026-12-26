@@ -3,7 +3,12 @@ import { usePlayList } from "@/store/play-list";
 
 import VolumeControl from "./control";
 
-export default function MusicVolume({ portalContainer }: { portalContainer?: HTMLElement }) {
+interface Props {
+  portalContainer?: HTMLElement;
+  onOpenChange?: (open: boolean) => void;
+}
+
+export default function MusicVolume({ portalContainer, onOpenChange }: Props) {
   const volume = usePlayList(s => (s.isMuted ? 0 : s.volume));
   return (
     <VolumeControl
@@ -12,6 +17,7 @@ export default function MusicVolume({ portalContainer }: { portalContainer?: HTM
       onStep={stepPlaybackVolume}
       onMute={togglePlaybackMute}
       portalContainer={portalContainer}
+      onOpenChange={onOpenChange}
     />
   );
 }

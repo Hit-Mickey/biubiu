@@ -24,12 +24,13 @@ import TrackSort from "@/components/track-sort";
 import { defaultSort, sortTracks, type SortOrder } from "@/components/track-sort/order";
 import { VirtualList } from "@/components/virtual-list";
 import { useModalStore } from "@/store/modal";
-import { usePlayList } from "@/store/play-list";
+import { syncWebDavQueue, usePlayList } from "@/store/play-list";
+import { webDavPlayItem } from "@/store/webdav-queue";
 
 import WebDavListEditor from "./list-editor";
 import WebDavPreferencesModal from "./preferences";
 import { RemoteTrackRow, RemoteTracksHeader } from "./tracks";
-import { webDavErrorMessage, webDavPlayItem } from "./utils";
+import { webDavErrorMessage } from "./utils";
 
 const RowHeight = 44;
 
@@ -53,6 +54,9 @@ const RemoteMusicPage = () => {
   const currentPlayItem = usePlayList(state => state.getPlayItem());
 
   useEffect(() => window.electron.onWebDavChange(refresh), [refresh]);
+  useEffect(() => {
+    if (data) syncWebDavQueue(data.lists);
+  }, [data]);
 
   const list = data?.lists.find(item => item.id === listId) ?? data?.lists[0];
   const listSort = (list && sortOrders?.[list.id]) || defaultSort;

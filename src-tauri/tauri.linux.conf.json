@@ -1,7 +1,12 @@
 {
   "bundle": {
     "targets": ["appimage", "deb", "rpm"],
+    "linux": {
+      "deb": { "depends": ["libmpv2 | libmpv1"] },
+      "rpm": { "depends": ["mpv-libs"] }
+    },
     "resources": {
+      "resources/mpv/NOTICE.md": "resources/mpv/NOTICE.md",
       "resources/ffmpeg/ffmpeg-linux": "resources/ffmpeg/ffmpeg-linux"
     }
   }

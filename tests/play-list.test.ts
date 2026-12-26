@@ -521,6 +521,169 @@ describe("play-list store", () => {
     },
   );
 
+  test("repairs stale WebDAV selections on startup, persists them and resumes without autoplay", async () => {
+    const song = {
+      id: "old",
+      webDavListId: "list",
+      type: "audio",
+      source: "webdav",
+      title: "Song",
+      ownerName: "Artist",
+      duration: 120,
+      audioUrl: "file:///cache/old",
+      cover: "biu-webdav://cover/list/old",
+    };
+    const track = { id: "new", title: "Song", artist: "Artist", duration: 120.02, hasCover: true, lossless: true };
+    const list = [song, { ...song, title: "Next", id: "old-next" }];
+    localStorage.setItem(
+      "play-list-store",
+      JSON.stringify({ version: 0, state: { list, playId: "old", nextId: "old-next" } }),
+    );
+    localStorage.setItem("play-current-time", "32");
+    vi.resetModules();
+    const { usePlayList: restored } = await import("@/store/play-list");
+    const player = restored.getState();
+    const getWebDavLibrary = vi.fn().mockResolvedValue({
+      lists: [{ id: "list", tracks: [track, { ...track, id: "new-next", title: "Next" }] }],
+    });
+    vi.stubGlobal("electron", { getWebDavLibrary, getWebDavTrackMetadata: vi.fn().mockResolvedValue(track) });
+    try {
+      await player.init();
+      expect(player.getAudio().src).toBe("");
+      expect(player.getAudio().paused).toBe(true);
+      expect(restored.getState()).toMatchObject({ playId: "new", nextId: "new-next", duration: 120.02 });
+      expect(player.getPlayItem()).toMatchObject({
+        audioUrl: "biu-webdav://audio/list/new",
+        cover: "biu-webdav://cover/list/new",
+        isLossless: true,
+      });
+      expect(JSON.parse(localStorage.getItem("play-list-store")!)).toMatchObject({
+        state: { playId: "new", nextId: "new-next" },
+      });
+      await player.togglePlay();
+      expect(player.getAudio().src).toBe("biu-webdav://audio/list/new");
+      expect(player.getAudio().currentTime).toBe(32);
+      expect(getWebDavLibrary).toHaveBeenCalledOnce();
+    } finally {
+      vi.unstubAllGlobals();
+      player.clear();
+      localStorage.removeItem("play-current-time");
+    }
+  });
+
+  test("retries a missing WebDAV ID only once at the same position when the index changes after startup", async () => {
+    const { addToast } = await import("@heroui/react");
+    const player = usePlayList.getState();
+    await player.init();
+    await player.play({
+      id: "old",
+      source: "webdav",
+      type: "audio",
+      title: "Song",
+      webDavListId: "list",
+      duration: 120,
+    });
+    const audio = player.getAudio();
+    audio.pause();
+    audio.currentTime = 42;
+    const play = vi
+      .spyOn(audio, "play")
+      .mockRejectedValueOnce(new DOMException("未找到 WebDAV 歌曲", "NotSupportedError"));
+    const track = { id: "new", title: "Song", duration: 120 };
+    const getWebDavLibrary = vi.fn().mockResolvedValue({ lists: [{ id: "list", tracks: [track] }] });
+    vi.stubGlobal("electron", { getWebDavLibrary, getWebDavTrackMetadata: vi.fn().mockResolvedValue(track) });
+    try {
+      await player.togglePlay();
+      expect(play).toHaveBeenCalledTimes(2);
+      expect(audio.src).toBe("biu-webdav://audio/list/new");
+      expect(audio.currentTime).toBe(42);
+      expect(getWebDavLibrary).toHaveBeenCalledOnce();
+      expect(addToast).not.toHaveBeenCalled();
+    } finally {
+      play.mockRestore();
+      vi.unstubAllGlobals();
+    }
+  });
+
+  test.each([
+    ["未找到 WebDAV 歌曲", "这条播放记录已失效，请从远程列表重新选择歌曲", 1],
+    ["未找到对应的 WebDAV 列表", "找不到这首歌所属的 WebDAV 列表", 0],
+    ["音频加载超时", "WebDAV 音频加载超时，请稍后重试", 0],
+  ])("reports %s once without replaying a missing or unrelated file", async (failure, title, reads) => {
+    const { addToast } = await import("@heroui/react");
+    const player = usePlayList.getState();
+    await player.init();
+    await player.play({
+      id: "old",
+      source: "webdav",
+      type: "audio",
+      title: "Song",
+      webDavListId: "list",
+      duration: 120,
+    });
+    const audio = player.getAudio();
+    audio.pause();
+    const play = vi.spyOn(audio, "play").mockRejectedValue(new DOMException(failure, "NotSupportedError"));
+    const getWebDavLibrary = vi.fn().mockResolvedValue({
+      lists: [{ id: "other", tracks: [{ id: "new", title: "Song", duration: 120 }] }],
+    });
+    vi.stubGlobal("electron", { getWebDavLibrary });
+    try {
+      await player.togglePlay();
+      expect(getWebDavLibrary).toHaveBeenCalledTimes(reads);
+      expect(play).toHaveBeenCalledOnce();
+      expect(usePlayList.getState()).toMatchObject({ playId: "old", isPlaying: false });
+      expect(addToast).toHaveBeenCalledOnce();
+      expect(addToast).toHaveBeenCalledWith({ title, color: "danger" });
+    } finally {
+      play.mockRestore();
+      vi.unstubAllGlobals();
+    }
+  });
+
+  test("does not switch back to a stale WebDAV selection after the user changes songs", async () => {
+    const { addToast } = await import("@heroui/react");
+    const player = usePlayList.getState();
+    await player.init();
+    const song = {
+      id: "old",
+      source: "webdav",
+      type: "audio",
+      title: "Song",
+      webDavListId: "list",
+      duration: 120,
+    } as const;
+    await player.play(song);
+    const audio = player.getAudio();
+    audio.pause();
+    const play = vi
+      .spyOn(audio, "play")
+      .mockRejectedValueOnce(new DOMException("未找到 WebDAV 歌曲", "NotSupportedError"));
+    let complete!: () => void;
+    const wait = new Promise<void>(resolve => {
+      complete = resolve;
+    });
+    const getWebDavLibrary = vi.fn(async () => {
+      await wait;
+      return { lists: [{ id: "list", tracks: [{ id: "new", title: "Song", duration: 120 }] }] };
+    });
+    vi.stubGlobal("electron", { getWebDavLibrary });
+    try {
+      const pending = player.togglePlay();
+      await vi.waitFor(() => expect(getWebDavLibrary).toHaveBeenCalledOnce());
+      await player.play({ ...song, title: "Chosen", id: "chosen" });
+      complete();
+      await pending;
+      expect(audio.src).toBe("biu-webdav://audio/list/chosen");
+      expect(play).toHaveBeenCalledTimes(2);
+      expect(addToast).not.toHaveBeenCalled();
+    } finally {
+      complete();
+      play.mockRestore();
+      vi.unstubAllGlobals();
+    }
+  });
+
   test("restores a saved queue and seek position before loading the media", async () => {
     const audioUrl = "file:///music/track.wav";
     localStorage.setItem(

@@ -10,7 +10,6 @@ import { useAppUpdateStore } from "@/store/app-update";
 import { useSettings } from "@/store/settings";
 
 import BackupPanel from "./backup-panel";
-import ListeningHistory from "./listening-history";
 import MenuSettings from "./menu-settings";
 import ProxySettings from "./proxy-settings";
 import ShortcutSettingsPage from "./shortcut-settings";
@@ -141,23 +140,7 @@ const SettingsPage = () => {
         ]
       : []),
     <Tab key="library" title="曲库与备份">
-      <Tabs
-        variant="underlined"
-        aria-label="曲库工具"
-        defaultSelectedKey="records"
-        classNames={{
-          base: "settings-tab-row",
-          tabList: "settings-tab-list",
-          panel: "settings-panel",
-        }}
-      >
-        <Tab key="records" title="听歌统计">
-          <ListeningHistory />
-        </Tab>
-        <Tab key="backups" title="数据备份">
-          <BackupPanel />
-        </Tab>
-      </Tabs>
+      <BackupPanel />
     </Tab>,
     <Tab key="proxy" title="代理设置">
       <ProxySettings control={system.control} />

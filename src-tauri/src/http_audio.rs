@@ -1,18 +1,16 @@
 use std::io::{self, Read, Seek, SeekFrom};
 use std::time::Duration;
 
-use parking_lot::Mutex;
 use reqwest::blocking::{Client, Response};
 use reqwest::header::{HeaderMap, ACCEPT_ENCODING, CONTENT_RANGE, RANGE};
 use reqwest::StatusCode;
-use symphonia::core::io::MediaSource;
 
-/// Keeps the current HTTP response open. Symphonia provides the read-ahead buffer.
+/// Keeps the current HTTP response open across reads from libmpv.
 pub struct HttpAudio {
     client: Client,
     url: String,
     headers: HeaderMap,
-    response: Mutex<Option<Response>>,
+    response: Option<Response>,
     position: u64,
     stream_position: u64,
     length: Option<u64>,
@@ -20,6 +18,10 @@ pub struct HttpAudio {
 }
 
 impl HttpAudio {
+    pub fn byte_len(&self) -> Option<u64> {
+        self.length
+    }
+
     pub fn open(client: Client, url: String, headers: HeaderMap) -> io::Result<Self> {
         Self::open_sized(client, url, headers, None)
     }
@@ -34,7 +36,7 @@ impl HttpAudio {
             client,
             url,
             headers,
-            response: Mutex::new(None),
+            response: None,
             position: 0,
             stream_position: 0,
             length: length.filter(|n| *n > 0),
@@ -51,7 +53,7 @@ impl HttpAudio {
             match action(self) {
                 Ok(value) => return Ok(value),
                 Err(err) => {
-                    self.response.get_mut().take();
+                    self.response.take();
                     if attempt == 2
                         || matches!(
                             err.kind(),
@@ -74,7 +76,7 @@ impl HttpAudio {
     }
 
     fn connect(&mut self) -> io::Result<()> {
-        self.response.get_mut().take();
+        self.response.take();
         let mut response = loop {
             let mut request = self
                 .client
@@ -140,7 +142,7 @@ impl HttpAudio {
             }
         }
         self.stream_position = self.position;
-        *self.response.get_mut() = Some(response);
+        self.response = Some(response);
         Ok(())
     }
 }
@@ -151,10 +153,10 @@ impl Read for HttpAudio {
             return Ok(0);
         }
         let n = self.retry(|s| {
-            if s.position != s.stream_position || s.response.get_mut().is_none() {
+            if s.position != s.stream_position || s.response.is_none() {
                 s.connect()?;
             }
-            let n = s.response.get_mut().as_mut().unwrap().read(buf)?;
+            let n = s.response.as_mut().unwrap().read(buf)?;
             if n == 0 && (s.position == 0 || s.length.is_some_and(|len| s.position < len)) {
                 return Err(io::Error::other("音频数据提前中断"));
             }
@@ -178,14 +180,5 @@ impl Seek for HttpAudio {
         }
         .ok_or(io::ErrorKind::InvalidInput)?;
         Ok(self.position)
-    }
-}
-
-impl MediaSource for HttpAudio {
-    fn is_seekable(&self) -> bool {
-        self.length.is_some()
-    }
-    fn byte_len(&self) -> Option<u64> {
-        self.length
     }
 }

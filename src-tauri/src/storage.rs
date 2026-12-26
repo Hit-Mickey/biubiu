@@ -18,15 +18,6 @@ pub struct PlaylistOp {
     pub value: Option<Value>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ListeningEntry {
-    pub at: i64,
-    pub key: String,
-    pub title: String,
-    pub source: String,
-    pub seconds: f64,
-}
-
 pub struct StorageManager {
     data_dir: PathBuf,
     db: Mutex<Connection>,
@@ -54,14 +45,6 @@ impl StorageManager {
              CREATE TABLE IF NOT EXISTS desktop_playlists (
                  entry_key TEXT PRIMARY KEY,
                  payload TEXT NOT NULL
-             );
-             CREATE TABLE IF NOT EXISTS listening_history (
-                 id INTEGER PRIMARY KEY AUTOINCREMENT,
-                 at INTEGER NOT NULL,
-                 track_key TEXT NOT NULL,
-                 title TEXT NOT NULL,
-                 source TEXT NOT NULL,
-                 seconds REAL NOT NULL
              );",
         )
         .map_err(|e| format!("init sqlite schema failed: {e}"))?;
@@ -480,67 +463,6 @@ impl StorageManager {
         tx.commit().map_err(|e| e.to_string())?;
         self.playlist_revision.fetch_add(1, Ordering::Release);
         Ok(true)
-    }
-
-    pub fn sqlite_history_get_all(&self, limit: usize) -> Result<Vec<ListeningEntry>, String> {
-        let conn = self.db.lock();
-        let mut stmt = conn
-            .prepare("SELECT at, track_key, title, source, seconds FROM listening_history ORDER BY id ASC LIMIT ?1")
-            .map_err(|e| e.to_string())?;
-        let rows = stmt
-            .query_map(params![limit as i64], |row| {
-                Ok(ListeningEntry {
-                    at: row.get(0)?,
-                    key: row.get(1)?,
-                    title: row.get(2)?,
-                    source: row.get(3)?,
-                    seconds: row.get(4)?,
-                })
-            })
-            .map_err(|e| e.to_string())?;
-        Ok(rows.flatten().collect())
-    }
-
-    pub fn sqlite_history_add(&self, entry: ListeningEntry, limit: usize) -> Result<(), String> {
-        let mut conn = self.db.lock();
-        let tx = conn.transaction().map_err(|e| e.to_string())?;
-        tx.execute(
-            "INSERT INTO listening_history (at, track_key, title, source, seconds) VALUES (?1, ?2, ?3, ?4, ?5)",
-            params![entry.at, entry.key, entry.title, entry.source, entry.seconds],
-        )
-        .map_err(|e| e.to_string())?;
-        let last_id = tx.last_insert_rowid();
-        let cutoff = last_id - limit as i64;
-        if cutoff > 0 {
-            tx.execute(
-                "DELETE FROM listening_history WHERE id <= ?1",
-                params![cutoff],
-            )
-            .map_err(|e| e.to_string())?;
-        }
-        tx.commit().map_err(|e| e.to_string())?;
-        Ok(())
-    }
-
-    pub fn sqlite_history_replace(
-        &self,
-        entries: Vec<ListeningEntry>,
-        limit: usize,
-    ) -> Result<(), String> {
-        let mut conn = self.db.lock();
-        let tx = conn.transaction().map_err(|e| e.to_string())?;
-        tx.execute("DELETE FROM listening_history", [])
-            .map_err(|e| e.to_string())?;
-        let start = entries.len().saturating_sub(limit);
-        for entry in &entries[start..] {
-            tx.execute(
-                "INSERT INTO listening_history (at, track_key, title, source, seconds) VALUES (?1, ?2, ?3, ?4, ?5)",
-                params![entry.at, entry.key, entry.title, entry.source, entry.seconds],
-            )
-            .map_err(|e| e.to_string())?;
-        }
-        tx.commit().map_err(|e| e.to_string())?;
-        Ok(())
     }
 
     pub fn data_dir(&self) -> &Path {

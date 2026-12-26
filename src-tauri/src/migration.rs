@@ -11,12 +11,11 @@ use serde::Deserialize;
 use serde_json::Value;
 use tokio_util::sync::CancellationToken;
 
-use crate::storage::{ListeningEntry, PlaylistOp, StorageManager};
+use crate::storage::{PlaylistOp, StorageManager};
 
 #[derive(Default, Deserialize)]
 struct LegacyLibrary {
     playlists: BTreeMap<String, Value>,
-    history: Vec<ListeningEntry>,
     local: BTreeMap<String, String>,
 }
 
@@ -77,17 +76,18 @@ pub fn copy_settings(legacy: &Path, target: &Path) -> io::Result<()> {
 
 fn chromium() -> Option<PathBuf> {
     #[cfg(windows)]
-    let paths: Vec<_> = ["ProgramFiles(x86)", "ProgramFiles"]
-        .iter()
-        .filter_map(std::env::var_os)
-        .flat_map(|dir| {
-            [
-                "Microsoft/Edge/Application/msedge.exe",
-                "Google/Chrome/Application/chrome.exe",
-            ]
-            .map(|p| PathBuf::from(&dir).join(p))
-        })
-        .collect();
+    let paths: Vec<_> = [
+        "Google/Chrome/Application/chrome.exe",
+        "Microsoft/Edge/Application/msedge.exe",
+    ]
+    .into_iter()
+    .flat_map(|browser| {
+        ["ProgramFiles", "ProgramFiles(x86)"]
+            .into_iter()
+            .filter_map(std::env::var_os)
+            .map(move |dir| PathBuf::from(dir).join(browser))
+    })
+    .collect();
     #[cfg(target_os = "macos")]
     let paths = [
         "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
@@ -252,9 +252,6 @@ pub async fn import_library(
             None,
         )?;
     }
-    if !library.history.is_empty() && storage.sqlite_history_get_all(1)?.is_empty() {
-        storage.sqlite_history_replace(library.history, 2000)?;
-    }
     save_new(&target.join(".electron-library-v2"), b"1").map_err(|e| e.to_string())
 }
 
@@ -275,7 +272,6 @@ mod tests {
           }
           localStorage.setItem("play-current-time","42");
           await put("biubiu-desktop-playlists","playlists","catalog",[{id:"fixture",name:"旧歌单"}]);
-          await put("biubiu-listening-history","entries",1,{at:123,key:"test",title:"歌曲",source:"本地",seconds:2});
           document.querySelector("pre").textContent="e30="; new Image().src="__GATE__/done";
           </script>"#;
         run_snapshot(&profile, temp.path(), seed).await.unwrap();
@@ -287,7 +283,6 @@ mod tests {
             db.playlist_entry("catalog").unwrap().unwrap()[0]["name"],
             "旧歌单"
         );
-        assert_eq!(db.sqlite_history_get_all(5).unwrap()[0].title, "歌曲");
         assert_eq!(
             db.read_json("legacy-renderer").unwrap().unwrap()["play-current-time"],
             "42"

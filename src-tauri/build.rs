@@ -7,8 +7,6 @@ fn main() {
     tauri_build::try_build(attributes).expect("Tauri build configuration");
 
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("android") {
-        // Oboe is a static C++ archive. Resolve its runtime before packaging the JNI library.
-        println!("cargo:rustc-link-arg-cdylib=-Wl,--start-group,-lc++_static,-lc++abi,-lunwind,--end-group");
         println!("cargo:rustc-link-arg-cdylib=-Wl,-z,defs,-z,max-page-size=16384");
     }
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {

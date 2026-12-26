@@ -8,7 +8,6 @@ import { saveBlob } from "@/common/utils/save-blob";
 import { useSettings } from "@/store/settings";
 import { appName } from "@shared/app";
 import { defaultAppSettings } from "@shared/settings/app-settings";
-import { StoreNameMap } from "@shared/store";
 
 const ImportExport = () => {
   const fileInputRef = useRef<HTMLInputElement>(null);
@@ -17,8 +16,7 @@ const ImportExport = () => {
 
   const handleExport = async () => {
     try {
-      const settingStore = await window.electron.getStore(StoreNameMap.AppSettings);
-      const blob = new Blob([JSON.stringify(settingStore?.appSettings ?? defaultAppSettings, null, 2)], {
+      const blob = new Blob([JSON.stringify(getSettings(), null, 2)], {
         type: "application/json",
       });
       if (

@@ -39,6 +39,9 @@ async function portableZip(release, zip) {
       "biubiu.exe",
       "resources/ffmpeg/ffmpeg.exe",
       "resources/ffmpeg/COPYING.LGPLv2.1",
+      "resources/mpv/libmpv-2.dll",
+      "resources/mpv/LICENSE.LGPL",
+      "resources/mpv/NOTICE.md",
       ...["logo.png", "tray.ico", "prev.png", "next.png", "play.png", "pause.png"].map(f => "icons/" + f),
     ];
     if (existsSync(path.join(release, "WebView2Loader.dll"))) files.push("WebView2Loader.dll");

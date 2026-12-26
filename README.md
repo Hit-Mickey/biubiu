@@ -24,7 +24,7 @@
 - **新增「我的歌单」和外部歌单导入**。可创建普通及动态歌单、关联 B 站收藏夹，并将网易云音乐和 QQ 音乐公开歌单的曲目匹配到 B 站。
 - **新增桌面歌词与歌词设置**。桌面歌词支持悬停工具栏、锁定、调色和调整字号。全屏歌词增加本地歌词读取和逐字高亮，歌词搜索可选 QQ 音乐、网易云或 LRCLIB，并可设置默认源。
 - **改进歌词显示与控制**。全屏和桌面歌词支持双语分行，桌面歌词长行可滚动。迷你播放器可直接开关桌面歌词。Windows 和 Linux 默认使用 `Ctrl+G` 在应用内开关歌词，使用 `Ctrl+Alt+G` 全局开关，macOS 对应 `⌘+G` 和 `⌘+⌥+G`。
-- **新增听歌统计及曲库备份**。可将播放记录保存在本机，并将配置和曲库备份到本地文件或 WebDAV。
+- **新增曲库备份**。可将歌单、播放队列和通用设置备份到本地文件或 WebDAV。
 - **新增 WebDAV 远程目录中的歌曲播放**，支持递归扫描、搜索排序、列表同步、封面、歌词和歌曲缓存。
 
 ## ✨原版功能
@@ -45,14 +45,14 @@
 | -------------------- | -------------------------------- | ----------------------------------------------------------------------------------------------------------------- |
 | Windows 10 / 11    | x64、ARM64                     | 双击对应架构的 `-setup.exe` 安装。便携版请将 `-portable.zip` 完整解压后运行 `biubiu.exe`。                      |
 | macOS 12 及以上    | Intel x64、Apple Silicon ARM64 | 打开 DMG，将 BiuBiu 拖至「应用程序」，也可解压对应架构的 ZIP。                                                  |
-| Linux              | x86_64、aarch64                | AppImage 需要执行权限，可运行 `chmod +x BiuBiu_*.AppImage`。Debian / Ubuntu 可用 DEB，Fedora 系发行版可用 RPM。 |
+| Linux              | x86_64、aarch64                | AppImage 依赖系统 libmpv，需要执行权限，可运行 `chmod +x BiuBiu_*.AppImage`。Debian / Ubuntu 可用 DEB，Fedora 系发行版可用 RPM。 |
 | Android 8.0 及以上 | ARM64、x86_64                  | 在含有 Android 安装包的发布中选择 `BiuBiu_版本号_android.apk`，打开后按系统提示安装。                           |
 
 应用启动后和运行期间会检查本仓库的最新正式版。「设置 → 关于应用」也可手动检查。点击「下载更新」会下载对应系统和架构的发布附件，并校验 GitHub 提供的 SHA-256。校验通过后，Windows 安装版可点击「退出并安装更新」，macOS 会打开 DMG，Linux 会打开系统安装工具或替换当前 AppImage。Windows 便携版可打开下载目录，退出程序后解压新 ZIP。
 
 ## Android 操作
 
-安卓版直接使用桌面端的页面组件、主题和 Rust 播放引擎。播放、入队、编辑歌单、搜索歌词及设置使用同一套操作逻辑。侧栏默认显示图标和文字，点 BiuBiu 名称上方的按钮可收起或展开文字，按钮始终靠左。在歌曲条目上连续轻点两下即可播放，点右侧省略号可打开 UP 主主页。B 站歌曲列表同时展示播放量和时长。底栏显示歌曲信息和播放控制，可直接选择线路、定时暂停、切换播放顺序、调整音量和倍速。点封面进入播放页查看歌词，点队列图标查看播放列表。锁屏、耳机和通知栏也能控制当前队列。
+安卓版与桌面端共用页面组件、主题和 libmpv 播放引擎。播放、入队、编辑歌单、搜索歌词及设置使用同一套操作逻辑。侧栏默认显示图标和文字，点 BiuBiu 名称上方的按钮可收起或展开文字，按钮始终靠左。在歌曲条目上连续轻点两下即可播放，点右侧省略号可打开 UP 主主页。B 站歌曲列表同时展示播放量和时长。底栏显示歌曲信息和播放控制，可直接选择线路、定时暂停、切换播放顺序、调整音量和倍速。点封面进入播放页查看歌词，点队列图标查看播放列表。锁屏、耳机和通知栏也能控制当前队列。
 
 在「本地音乐」中添加系统文件选择器授权的音乐目录。「远程列表」可直接使用 WebDAV，连接密码通过 Android Keystore 加密。Android 10 及以上的默认下载目录为 `Download/BiuBiu`，也可在设置中选择其他目录。
 
@@ -60,7 +60,7 @@
 
 建议先在旧版「设置 → 曲库与备份」导出一份备份，然后退出旧版，启动新版。新版首次启动会从同一用户的旧版配置目录读取通用设置、快捷键、WebDAV 列表、歌词和下载记录。已有的新版配置优先。旧版目录保留，可继续使用原版导出备份。
 
-旧版的桌面歌单、听歌记录和播放队列保存在 Chromium 数据库。迁移时会临时使用已安装的 Edge、Chrome 或 Chromium 读取 BiuBiu 数据库的副本，导入歌单、记录、队列和播放位置，完成后关闭临时浏览器。缺少可用浏览器或读库失败时，下次启动会重试。也可在新版「设置 → 曲库与备份」导入旧版导出的曲库文件。导入已有文件时，界面会预览将替换的内容。
+旧版的桌面歌单和播放队列保存在 Chromium 数据库。迁移时会临时使用已安装的 Edge、Chrome 或 Chromium 读取 BiuBiu 数据库的副本，导入歌单、队列和播放位置，完成后关闭临时浏览器。缺少可用浏览器或读库失败时，下次启动会重试。也可在新版「设置 → 曲库与备份」导入旧版导出的曲库文件。导入已有文件时，界面会预览将替换的内容。
 
 新版需要在 B 站重新登录，并在需要认证的 WebDAV 列表中重新填写密码。WebDAV 音频缓存可在下次播放时重新生成。Windows 正式版配置在 `%APPDATA%\BiuBiu-Tauri`，macOS 在 `~/Library/Application Support/BiuBiu-Tauri`，Linux 在 `${XDG_CONFIG_HOME:-~/.config}/BiuBiu-Tauri`。开发版使用带 `-dev` 的独立目录。
 
@@ -84,12 +84,12 @@
 - **桌面歌词**：点击播放栏或全屏歌词区的按钮直接显示，再次点击打开设置。鼠标移入歌词窗口时，工具栏在歌词上方居中显示，可锁定、调整颜色和字号或关闭。颜色和字号会保存，锁定后鼠标可穿透歌词区域。
 - **歌词搜索默认源**：在「设置 → 常规设置 → 播放」中选择。初始为 QQ 音乐，可改用网易云或 LRCLIB。
 - **定时暂停**：点击底部播放栏的时钟，输入时长并选择秒、分钟或小时（如 `90 秒`、`1.5 小时`），点击「开始定时」。也可使用快捷分钟按钮，或在到点前随时更新、取消；到点只暂停，不退出应用。
-- **设置 → 曲库与备份**：听歌统计默认关闭；开启后仅在本机保存最近 2,000 次播放至结尾的记录。数据备份支持文件，以及已有 WebDAV 列表目录下的 `BiuBiu-Backups/`。恢复前可预览，确认后替换桌面歌单、队列、听歌记录和通用设置，不会自动播放。备份不包含音频、目录凭据或代理密码，本地路径和 WebDAV 连接需另行配置。常规设置中的旧版配置导入／导出保留。
+- 在 **设置 → 曲库与备份** 中可将备份保存到本地文件或已有 WebDAV 列表目录下的 `BiuBiu-Backups/`。恢复前可预览，确认后替换桌面歌单、播放队列和通用设置，不会自动播放。备份不包含音频、目录凭据或代理密码，本地路径和 WebDAV 连接需另行配置。常规设置中仍可单独导入和导出配置。
 - **播放线路**：点击播放栏定时暂停左侧，或全屏播放页搜索歌词下方的「播放线路」，可测试当前 B 站歌曲的节点并保存首选线路。
 
 ## 本地开发与打包
 
-桌面外壳使用 Tauri v2，主窗口、迷你播放器和桌面歌词使用系统 WebView。Rust 负责播放队列、音频解码、输出、下载、WebDAV、SQLite 和系统媒体控制。切换到迷你播放器或关闭到托盘时会释放主窗口，后台播放、定时暂停和播放进度由 Rust 继续维护。退出后再次打开，可以从保存的位置继续播放。
+桌面外壳使用 Tauri v2，主窗口、迷你播放器和桌面歌词使用系统 WebView。libmpv 负责 B 站、WebDAV 和本地音乐的解码、音频输出、播放时钟、跳转与倍速。Rust 负责播放队列、网络重连、文件访问、下载、WebDAV、SQLite 和系统媒体控制。切换到迷你播放器或关闭到托盘时会释放主窗口，后台播放、定时暂停和播放进度由 Rust 继续维护。退出后再次打开，可以从保存的位置继续播放。
 
 准备 Node.js（22.17.1 及以上的 22.x，或 24.20.0 及以上的 24.x）、pnpm 10.24.0 和稳定版 Rust。Windows 推荐安装 Visual Studio C++ 桌面开发工具和 WebView2，macOS 需要 Xcode 命令行工具。Ubuntu 22.04 所需系统开发包见发布工作流的「Linux build libraries」。 [Tauri 开发环境](https://v2.tauri.app/start/prerequisites/) · [发布工作流](.github/workflows/release.yml)
 
@@ -101,14 +101,20 @@ pnpm dev
 ```bash
 pnpm exec tsc --noEmit
 pnpm exec vitest run
+node scripts/prepare-media.mjs
 cargo test --manifest-path src-tauri/Cargo.toml
+cargo test --manifest-path src-tauri/Cargo.toml --lib mpv::tests -- --ignored
 pnpm build
 node scripts/collect-release.mjs
 ```
 
 `pnpm build:web` 构建网页资源，输出到 `dist/web/`。`pnpm build` 构建当前平台的程序和安装包。Windows 可直接运行 `src-tauri/target/release/biubiu.exe` 测试，安装包位于 `src-tauri/target/release/bundle/nsis/`。最后一条命令将本平台发布附件整理到 `dist/release/`，包括 Windows 便携 ZIP 或 macOS 应用 ZIP。
 
-Windows x64 仓库附带精简版 FFmpeg。Linux 和 macOS 首次开发或打包时会从 FFmpeg 官方下载源码、验证摘要并为本机架构编译，需要 Bash、C 编译器和 GNU Make。Windows ARM64 的发布任务使用 CLANGARM64 编译原生 FFmpeg。构建选项和所用源码版本见 [FFmpeg 构建脚本](scripts/build-ffmpeg.sh)，随包分发的许可见 [LGPL 2.1](src-tauri/resources/ffmpeg/COPYING.LGPLv2.1)。
+首次开发或打包时，[构建脚本](scripts/prepare-mpv.mjs) 会为 Windows、macOS 和 Android 下载指定架构的 libmpv，校验 SHA-256 后解压，下载缓存位于 `.cache/mpv-check/`。这三个平台随包附带动态库，无需单独安装 mpv 播放器。Linux 使用系统提供的 libmpv，AppImage 用户也需要安装该运行库。Ubuntu 22.04 可安装 `libmpv1`，使用较新版本的 Debian / Ubuntu 可安装 `libmpv2`，Fedora 可安装 `mpv-libs`。
+
+上面的 `mpv::tests` 集成测试会加载实际的 libmpv，使用静音样本和本机 HTTP 服务检查续播、跳转、倍速、单曲循环、断流重连和错误处理，运行时无需声卡。桌面端发布工作流会在收集安装包前执行这些测试。
+
+FFmpeg 继续用于下载转换和全屏频谱分析。频谱仅在需要显示时启动，网络音频可能产生额外流量。Windows x64 仓库附带精简版 FFmpeg。Linux 和 macOS 首次开发或打包时会从 FFmpeg 官方下载源码、验证摘要并为本机架构编译，需要 Bash、C 编译器和 GNU Make。Windows ARM64 的发布任务使用 CLANGARM64 编译原生 FFmpeg。构建选项和所用源码版本见 [FFmpeg 构建脚本](scripts/build-ffmpeg.sh)，随包分发的许可见 [LGPL 2.1](src-tauri/resources/ffmpeg/COPYING.LGPLv2.1)。
 
 ### 构建 Android APK
 
