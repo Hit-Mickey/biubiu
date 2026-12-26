@@ -18,6 +18,7 @@ import {
 import { RiDeleteBinLine, RiExternalLinkLine, RiFolderLine } from "@remixicon/react";
 import { filesize } from "filesize";
 
+import { useDirectoryPath } from "@/common/hooks/use-directory-labels";
 import { formatMillisecond } from "@/common/utils/time";
 import { openBiliVideoLink } from "@/common/utils/url";
 import Empty from "@/components/empty";
@@ -30,6 +31,8 @@ import DownloadProgress from "./progress";
 
 const DownloadList = () => {
   const downloadPath = useSettings(s => s.downloadPath);
+  const downloadLabel = useDirectoryPath(downloadPath);
+  const isDocumentTree = downloadPath?.startsWith("content://");
   const [downloadList, setDownloadList] = useState<MediaDownloadTask[]>([]);
   const [fileType, setFileType] = useState<string>("all");
 
@@ -96,9 +99,19 @@ const DownloadList = () => {
     <ScrollContainer enableBackToTop className="h-full w-full px-4">
       <div className="mb-2 flex items-center justify-between">
         <h1 className="page-heading flex items-center space-x-1">下载记录</h1>
-        <div className="flex items-center space-x-1">
-          <Button variant="flat" onPress={openDownloadDir} startContent={<RiFolderLine size={18} />}>
-            <span className="truncate">{downloadPath}</span>
+        <div className="flex min-w-0 items-center space-x-1">
+          <Button
+            variant="flat"
+            className={isDocumentTree ? "h-auto min-h-10 max-w-full min-w-0 py-2" : undefined}
+            onPress={openDownloadDir}
+            startContent={<RiFolderLine className="shrink-0" size={18} />}
+          >
+            <span
+              className={isDocumentTree ? "text-start break-all whitespace-normal" : "truncate"}
+              title={downloadLabel}
+            >
+              {downloadLabel}
+            </span>
           </Button>
         </div>
       </div>

@@ -152,6 +152,11 @@ pub async fn dialog_select_directory(title: Option<String>) -> Result<Option<Str
 }
 
 #[tauri::command]
+pub async fn android_directory_names(uris: Vec<String>) -> Result<Value, String> {
+    call("directoryNames", json!({ "uris": uris })).await
+}
+
+#[tauri::command]
 pub async fn local_music_resolve(
     state: State<'_, Arc<AppState>>,
     ids: Vec<String>,

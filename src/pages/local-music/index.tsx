@@ -10,9 +10,10 @@ import {
   RiSearchLine,
 } from "@remixicon/react";
 import { useVirtualizer } from "@tanstack/react-virtual";
-import { useLocalStorageState } from "ahooks";
+import { useLatest, useLocalStorageState } from "ahooks";
 
 import { detectPlatform } from "@/bridge/env";
+import { useDirectoryLabels } from "@/common/hooks/use-directory-labels";
 import { localMediaUrl } from "@/common/utils/local-media-url";
 import Empty from "@/components/empty";
 import IconButton from "@/components/icon-button";
@@ -44,6 +45,8 @@ function playItemFromFile(song: LocalMusicItem) {
 
 const LocalMusicPage = () => {
   const localDirs = useSettings(s => s.localMusicDirs);
+  const directories = useDirectoryLabels(localDirs);
+  const latestDirectories = useLatest(directories);
   const updateSettings = useSettings(s => s.update);
   const { onOpenConfirmModal } = useModalStore();
   const [list, setList] = useState<LocalMusicItem[]>([]);
@@ -78,7 +81,9 @@ const LocalMusicPage = () => {
         if (unavailable.length)
           addToast({
             title: "部分目录无法读取，已保留上次扫描结果",
-            description: unavailable.join("、"),
+            description: unavailable
+              .map(dir => latestDirectories.current.find(item => item.key === dir)?.path ?? dir)
+              .join("、"),
             color: "warning",
           });
       })
@@ -91,7 +96,7 @@ const LocalMusicPage = () => {
     return () => {
       active = false;
     };
-  }, [localDirs, refresh]);
+  }, [localDirs, refresh, latestDirectories]);
 
   const filtered = useMemo(() => {
     const query = keyword.trim().toLowerCase();
@@ -105,12 +110,6 @@ const LocalMusicPage = () => {
       order,
     );
   }, [list, selectedDir, keyword, order]);
-
-  const getDirName = (p: string) => {
-    const trimmed = p.replace(/[\\/]+$/, "");
-    const parts = trimmed.split(/[/\\]/);
-    return parts[parts.length - 1] || trimmed;
-  };
 
   const rowVirtualizer = useVirtualizer({
     count: filtered.length,
@@ -206,7 +205,10 @@ const LocalMusicPage = () => {
         <h1 className="page-heading flex items-center space-x-1">本地音乐</h1>
         {android && (
           <span className="phone-count">
-            {selectedDir !== "all" ? getDirName(selectedDir) : "全部目录"} · {filtered.length} 首
+            <span className="flex gap-1">
+              <span className="truncate">{directories.find(dir => dir.key === selectedDir)?.label ?? "全部目录"}</span>
+              <span className="shrink-0">· {filtered.length} 首</span>
+            </span>
           </span>
         )}
         <div className="flex items-center space-x-1">
@@ -281,17 +283,22 @@ const LocalMusicPage = () => {
                   color: "primary",
                   hideSelectedIcon: true,
                 }}
-                items={[
-                  { key: "all", label: "全部目录" },
-                  ...(localDirs || []).map(dir => ({ key: dir, label: getDirName(dir) })),
-                ]}
+                items={[{ key: "all", label: "全部目录" }, ...directories]}
                 selectedKeys={[selectedDir]}
-                onSelectionChange={keys => {
-                  const v = Array.from(keys as Set<string>)[0];
-                  setSelectedDir(v);
+                onChange={event => {
+                  const dir = event.target.value;
+                  if (dir === "all" || localDirs?.includes(dir)) setSelectedDir(dir);
                 }}
               >
-                {item => <SelectItem key={item.key}>{item.label as string}</SelectItem>}
+                {item => (
+                  <SelectItem
+                    key={item.key}
+                    textValue={item.label}
+                    classNames={android ? { title: "whitespace-normal break-all" } : undefined}
+                  >
+                    {item.label}
+                  </SelectItem>
+                )}
               </Select>
               <IconButton
                 variant="flat"

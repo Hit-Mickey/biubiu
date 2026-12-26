@@ -28,6 +28,25 @@ internal class MusicDocuments(private val context: Context) {
                 DocumentsContract.getTreeDocumentId(it.uri) == DocumentsContract.getTreeDocumentId(uri)
         }?.uri ?: error("请在本地音乐中重新授权这个目录")
     }
+    fun directoryNames(uris: JSONArray): Map<String, String> {
+        val requested = (0 until uris.length()).mapTo(HashSet()) { uris.getString(it) }
+        val names = mutableMapOf<String, String>()
+        for (grant in resolver.persistedUriPermissions) {
+            val root = grant.uri
+            val key = root.toString()
+            if (!grant.isReadPermission || key !in requested) continue
+            try {
+                val folder = DocumentsContract.buildDocumentUriUsingTree(root, DocumentsContract.getTreeDocumentId(root))
+                val name = resolver.query(folder, arrayOf(Doc.COLUMN_DISPLAY_NAME), null, null, null)?.use {
+                    if (it.moveToFirst()) it.getString(0) else null
+                }
+                if (!name.isNullOrBlank()) names[key] = name
+            } catch (_: Exception) {
+                // A single unavailable provider must not hide the remaining directory names.
+            }
+        }
+        return names
+    }
     private data class Entry(val uri: Uri, val name: String, val size: Long, val time: Long)
     private fun entries(root: Uri): List<Entry> {
         val children = DocumentsContract.buildChildDocumentsUriUsingTree(root, DocumentsContract.getTreeDocumentId(root))

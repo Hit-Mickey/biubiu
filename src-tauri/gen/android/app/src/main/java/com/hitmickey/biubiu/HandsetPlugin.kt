@@ -69,6 +69,7 @@ class HandsetPlugin(private val host: Activity) : Plugin(host) {
             true
         } }
     }
+    @Command fun directoryNames(i: Invoke) = io.execute { result(i) { docs.directoryNames(i.getArgs().getJSONArray("uris")) } }
     @Command fun scan(i: Invoke) = io.execute { result(i) { docs.scan(i.getArgs().getJSONArray("dirs"), i.getArgs().optJSONArray("ids")) } }
     @Command fun openDocument(i: Invoke) = result(i) { docs.fd(Uri.parse(i.getArgs().getString("uri"))) }
     @Command fun documentLyrics(i: Invoke) = io.execute { result(i) { docs.lyrics(Uri.parse(i.getArgs().getString("uri"))) } }

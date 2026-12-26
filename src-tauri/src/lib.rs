@@ -84,6 +84,8 @@ pub fn run() {
             commands::dialog_select_directory,
             #[cfg(target_os = "android")]
             android::dialog_select_directory,
+            #[cfg(target_os = "android")]
+            android::android_directory_names,
             commands::dialog_select_file,
             #[cfg(desktop)]
             commands::shell_show_file_in_folder,
