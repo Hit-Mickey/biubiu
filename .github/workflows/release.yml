@@ -124,7 +124,43 @@ jobs:
         run: |
           pnpm exec tsc --noEmit
           pnpm exec vitest run
-      - run: pnpm build --target ${{ matrix.target }}
+      - if: runner.os != 'macOS'
+        run: pnpm build --target ${{ matrix.target }}
+      - name: Build macOS app and verify DMG
+        if: runner.os == 'macOS'
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          bundle="src-tauri/target/$TARGET/release/bundle"
+          name=$(node -p "require('./package.json').productName")
+          version=$(node -p "require('./package.json').version")
+          arch=${TARGET%%-*}
+          if [[ "$arch" == x86_64 ]]; then arch=x64; fi
+          dmg="$bundle/dmg/${name}_${version}_${arch}.dmg"
+          log="$RUNNER_TEMP/tauri-build.log"
+
+          pnpm build --target "$TARGET" 2>&1 | tee "$log" || {
+            status=$?
+            # The fallback creates an unsigned DMG. Never skip a configured signing step.
+            if [[ -n "${APPLE_SIGNING_IDENTITY:-}${APPLE_CERTIFICATE:-}" ]] ||
+               ! grep -Fq 'error running bundle_dmg.sh' "$log" ||
+               ! grep -Eq "hdiutil: couldn't eject .* - Resource busy" "$log"; then
+              exit "$status"
+            fi
+            echo "::warning::Temporary DMG was busy. Creating a compressed DMG from the finished app."
+            app="$bundle/macos/$name.app"
+            executable=$(plutil -extract CFBundleExecutable raw -o - "$app/Contents/Info.plist")
+            test -f "$app/Contents/MacOS/$executable"
+            test -x "$app/Contents/MacOS/$executable"
+            # Stage only the app and Applications link, excluding the mounted rw.*.dmg.
+            stage=$(mktemp -d "$RUNNER_TEMP/dmg.XXXXXX")
+            ditto "$app" "$stage/$name.app"
+            ln -s /Applications "$stage/Applications"
+            hdiutil create -volname "$name" -fs HFS+ -format UDZO -srcfolder "$stage" "$dmg"
+          }
+          hdiutil verify "$dmg"
       - name: Test libmpv playback without an audio device
         run: cargo test --locked --manifest-path src-tauri/Cargo.toml --target ${{ matrix.target }} --release --lib mpv::tests -- --ignored
       - id: collect
