@@ -4,6 +4,7 @@ import { addToast, Drawer, DrawerBody, DrawerContent, DrawerHeader } from "@hero
 import { RiDeleteBinLine, RiFocus3Line } from "@remixicon/react";
 import { uniqBy } from "es-toolkit/array";
 
+import { detectPlatform } from "@/bridge/env";
 import { openBiliVideoLink } from "@/common/utils/url";
 import { type ScrollRefObject } from "@/components/scroll-container";
 import { VirtualList } from "@/components/virtual-list";
@@ -18,6 +19,7 @@ import ListItem from "./list-item";
 const RowHeight = 64;
 
 const PlayListDrawer = () => {
+  const android = detectPlatform() === "android";
   const scrollRef = useRef<ScrollRefObject | null>(null);
   const isOpen = useModalStore(s => s.isPlayListDrawerOpen);
   const setOpen = useModalStore(s => s.setPlayListDrawerOpen);
@@ -115,19 +117,21 @@ const PlayListDrawer = () => {
     <Drawer
       radius="md"
       shadow="md"
-      backdrop="transparent"
-      size="sm"
-      hideCloseButton
+      placement={android ? "bottom" : "right"}
+      backdrop={android ? "opaque" : "transparent"}
+      size={android ? "2xl" : "sm"}
+      hideCloseButton={!android}
       disableAnimation
       isOpen={isOpen}
       onOpenChange={setOpen}
       classNames={{
         backdrop: "z-200 window-no-drag",
         wrapper: "z-200 window-no-drag",
-        base: "data-[placement=right]:mb-22",
+        base: android ? "phone-queue rounded-t-3xl" : "data-[placement=right]:mb-22",
+        closeButton: android ? "top-3 right-2" : undefined,
       }}
     >
-      <DrawerContent>
+      <DrawerContent aria-label="播放列表">
         <DrawerHeader className="border-divider/40 flex flex-row items-center justify-between space-x-2 border-b px-4 py-3">
           <h3>
             播放列表<span className="text-default-500 text-sm">({pureList?.length || 0})</span>

@@ -12,6 +12,7 @@ import { formatDuration, formatMillisecond } from "@/common/utils/time";
 import { trackPressProps } from "@/common/utils/track-press";
 import ContextMenu from "@/components/context-menu";
 import IconButton from "@/components/icon-button";
+import AndroidTrack from "@/components/music-list-item/android-track";
 
 import OperationMenu, { type LocalOperationItem } from "../local-music/operation";
 
@@ -26,6 +27,19 @@ interface HeaderProps {
 }
 
 export function RemoteTracksHeader({ selecting, allSelected, someSelected, onSelectAll }: HeaderProps) {
+  if (detectPlatform() === "android") {
+    return selecting ? (
+      <Checkbox
+        className="my-0"
+        size="sm"
+        isSelected={allSelected}
+        isIndeterminate={someSelected && !allSelected}
+        onValueChange={onSelectAll}
+      >
+        选择当前结果
+      </Checkbox>
+    ) : null;
+  }
   return (
     <div className={clsx(grid, "text-default-500 min-h-9 text-xs")}>
       <span className="text-center">
@@ -72,6 +86,27 @@ interface RowProps {
 
 export function RemoteTrackRow({ track, number, active, selecting, selected, onSelect, onAction }: RowProps) {
   const [menuOpen, setMenuOpen] = useState(false);
+  if (detectPlatform() === "android") {
+    return (
+      <ContextMenu items={menus} onAction={onAction} disabled={menuOpen}>
+        <AndroidTrack
+          title={track.title}
+          artist={track.artist || track.album || "WebDAV"}
+          badge={track.format}
+          duration={track.duration}
+          current={active}
+          onPlay={selecting ? undefined : () => onAction("play")}
+          leading={
+            selecting && (
+              <Checkbox aria-label={`选择 ${track.title}`} size="sm" isSelected={selected} onValueChange={onSelect} />
+            )
+          }
+        >
+          <OperationMenu items={menus} onOpenChange={setMenuOpen} onAction={onAction} />
+        </AndroidTrack>
+      </ContextMenu>
+    );
+  }
   const filename = track.folder ? `${track.folder}/${track.filename}` : track.filename;
   return (
     <ContextMenu items={menus} onAction={onAction} disabled={menuOpen} contentClassName="w-[168px]">
@@ -81,7 +116,7 @@ export function RemoteTrackRow({ track, number, active, selecting, selected, onS
           "group h-11 rounded-md text-sm",
           active ? "bg-primary/15 text-primary" : "hover:bg-default-100",
         )}
-        {...trackPressProps(selecting && detectPlatform() === "android" ? undefined : () => onAction("play"))}
+        {...trackPressProps(() => onAction("play"))}
       >
         {selecting ? (
           <Checkbox
@@ -91,8 +126,6 @@ export function RemoteTrackRow({ track, number, active, selecting, selected, onS
             onValueChange={onSelect}
             onDoubleClick={event => event.stopPropagation()}
           />
-        ) : detectPlatform() === "android" ? (
-          <span className="text-center text-xs tabular-nums">{number}</span>
         ) : (
           <IconButton
             aria-label={`播放 ${track.title}`}

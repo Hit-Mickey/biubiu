@@ -4,6 +4,7 @@ import { addToast, Button, Link, Spinner, Tab, Tabs } from "@heroui/react";
 import { RiPlayFill, RiRefreshLine } from "@remixicon/react";
 import { isAxiosError } from "axios";
 
+import { detectPlatform } from "@/bridge/env";
 import log from "@/common/utils/logger";
 import AsyncButton from "@/components/async-button";
 import Empty from "@/components/empty";
@@ -288,6 +289,10 @@ const MusicRecommend = () => {
       return;
     }
 
+    if (detectPlatform() === "android") {
+      await usePlayList.getState().playList(items);
+      return;
+    }
     await usePlayList.getState().addList(items);
     addToast({ title: `已添加 ${items.length} 首到播放列表`, color: "success" });
   }, [list]);
@@ -369,13 +374,14 @@ const MusicRecommend = () => {
 
   return (
     <ScrollContainer enableBackToTop ref={scrollerRef} className="h-full w-full px-4">
-      <div className="library-actions mb-2 flex items-center justify-between gap-2">
+      <div className="library-actions recommend-tools mb-2 flex items-center justify-between gap-2">
         <Tabs
+          aria-label="推荐分类"
           variant="solid"
           size="lg"
           radius="md"
           classNames={{
-            cursor: "rounded-medium",
+            cursor: "recommend-cursor rounded-medium",
           }}
           selectedKey={activeTab}
           onSelectionChange={key => {
@@ -412,7 +418,7 @@ const MusicRecommend = () => {
             startContent={<RiPlayFill size={18} />}
             isDisabled={initialLoading || list.length === 0}
             onPress={handlePlayAll}
-            className="dark:text-black"
+            className="play-recommend dark:text-black"
           >
             全部播放
           </AsyncButton>

@@ -15,6 +15,7 @@ import { useSettings } from "@/store/settings";
 import type { ContextMenuItem } from "../context-menu";
 
 import ContextMenu from "../context-menu";
+import AndroidTrack from "./android-track";
 import OperationMenu from "./operation";
 import { getMusicListItemGrid } from "./styles";
 import { useTrackMenu } from "./use-track-menu";
@@ -73,13 +74,32 @@ const MusicListItem = ({
   const displayMode = useSettings(state => state.displayMode);
   const isCompact = displayMode === "compact";
 
+  if (android) {
+    return (
+      <ContextMenu items={menu.items} onAction={menu.onAction}>
+        <AndroidTrack
+          title={title}
+          cover={cover}
+          compact={isCompact}
+          current={isPlay}
+          artist={upName}
+          views={playCount}
+          duration={duration}
+          onPlay={onPress}
+        >
+          {Boolean(menu.items.length) && <OperationMenu items={menu.items} onAction={menu.onAction} />}
+        </AndroidTrack>
+      </ContextMenu>
+    );
+  }
+
   const author = (
     <span
       className={clx("text-foreground-500 max-w-full truncate text-sm", {
-        "cursor-pointer hover:underline": !android && upMid,
+        "cursor-pointer hover:underline": upMid,
       })}
       onClick={
-        android || !upMid
+        !upMid
           ? undefined
           : event => {
               event.stopPropagation();
@@ -129,7 +149,7 @@ const MusicListItem = ({
                   className="m-0"
                   params="672w_378h_1c.avif"
                 />
-                {!android && !isPlay && typeof onPress === "function" && (
+                {!isPlay && typeof onPress === "function" && (
                   <div className="absolute inset-0 z-20 flex items-center justify-center rounded-md bg-[rgba(0,0,0,0.35)] opacity-0 group-hover:opacity-100">
                     <RiPlayFill
                       size={20}

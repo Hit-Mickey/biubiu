@@ -55,12 +55,12 @@ const setPlatform = (platform: "android" | "windows") => {
   };
 };
 
-const renderSideNav = async () => {
+const renderSideNav = async (drawer?: { isOpen: boolean; onClose: VoidFunction }) => {
   await import("@/layout/side/collection");
   await act(async () => {
     root.render(
       <MemoryRouter>
-        <SideNav />
+        <SideNav drawer={drawer} />
       </MemoryRouter>,
     );
   });
@@ -144,6 +144,21 @@ afterEach(async () => {
 });
 
 describe("Android 侧边栏收藏夹滚动与收起", () => {
+  it("shows labels in the phone drawer and closes it without changing the wide-screen preference", async () => {
+    const onClose = vi.fn();
+    useSettings.setState({ sideMenuCollapsed: true, sideMenuWidth: 320 });
+    await renderSideNav({ isOpen: true, onClose });
+
+    const drawer = document.querySelector('.phone-navigation[aria-label="导航菜单"]');
+    expect(drawer?.querySelector('[aria-label*="侧栏文字"]')).toBeNull();
+    expect(drawer?.querySelector('a[href="/local-music"]')?.textContent).toContain("本地音乐");
+    expect(drawer?.querySelectorAll('a[href^="/collection/"]')).toHaveLength(64);
+    await pressButton(drawer?.querySelector('button[aria-label="关闭导航菜单"]'));
+    expect(onClose).toHaveBeenCalledTimes(1);
+    expect(useSettings.getState().sideMenuCollapsed).toBe(true);
+    expect(useSettings.getState().sideMenuWidth).toBe(320);
+  });
+
   it("keeps pan-y touch scrolling on 32+32 items and separates swipe scroll from long-press drag", async () => {
     await renderSideNav();
 

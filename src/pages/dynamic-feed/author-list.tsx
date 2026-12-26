@@ -191,7 +191,7 @@ const AuthorList: React.FC<AuthorListProps> = ({ selectedAuthorMid, onSelect, an
   if (android) {
     return (
       <div className="border-divider/40 w-full min-w-0 shrink-0 border-b">
-        <div className="px-3 pt-2 pb-1">
+        <div className="page-heading px-3 pt-2 pb-1">
           <h1 className="min-w-0 truncate text-base font-semibold">用户动态</h1>
         </div>
         <div

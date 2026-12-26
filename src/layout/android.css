@@ -1,7 +1,3 @@
-.phone-controls .transport-controls > * {
-  margin: 0;
-}
-
 html[data-platform="android"] #main-sidebar {
   width: 7.25rem;
 }
@@ -20,7 +16,7 @@ html[data-platform="android"] #main-sidebar .side-menu-label {
   text-align: start;
 }
 
-html[data-platform="android"] #main-sidebar a:has(.side-menu-label) {
+:where(html[data-platform="android"] #main-sidebar) a:has(.side-menu-label) {
   height: auto;
   min-height: 2.5rem;
 }
@@ -77,68 +73,370 @@ html[data-platform="android"] .navbar-search > .absolute {
 
 html[data-platform="android"] .main-playbar {
   height: auto;
+  box-shadow: 0 -1px 0 hsl(var(--heroui-foreground) / 7%);
 }
 
-.phone-playbar {
-  padding: 0.2rem 0.35rem;
-  display: flex;
-  flex-direction: column;
+html[data-platform="android"] .os-scrollbar {
+  --os-size: 3px;
 }
 
-.phone-song,
-.phone-tools {
-  display: flex;
-  align-items: center;
+.phone-count {
+  display: none;
 }
 
-.phone-song {
-  padding-inline: 0.2rem;
+.phone-header {
+  padding-inline: 0.5rem;
 }
 
-.phone-song [data-id="full-screen-player-open"] :is(img, [data-slot="wrapper"]),
-.phone-song [data-id="full-screen-player-open"] > :first-child {
-  width: 2.75rem !important;
-  height: 2.75rem !important;
+.phone-header .navbar-avatar {
+  width: 1.875rem;
+  height: 1.875rem;
+  margin-inline: 0.25rem 0.5rem;
+  box-shadow: none;
+  outline: none;
 }
 
-.phone-controls {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr);
-  align-items: center;
+html[data-platform="android"] .phone-search .navbar-search {
+  max-width: none;
+}
+
+html[data-platform="android"] .phone-search .navbar-search > .absolute {
   width: 100%;
-  max-width: 40rem;
-  align-self: center;
+  max-width: 100%;
 }
 
-.phone-tools {
-  justify-content: space-evenly;
+html[data-platform="android"] .phone-navigation {
+  width: 11.5rem;
+  max-width: calc(100vw - 2.75rem);
 }
 
-.phone-controls button {
-  width: clamp(1.9rem, 10vw, 2.75rem);
+html[data-platform="android"] .phone-navigation #main-sidebar {
+  width: 100%;
+  background: hsl(var(--heroui-default-100) / 60%);
+  border: 0;
+}
+
+html[data-platform="android"] .phone-navigation #sidebar-navigation {
+  padding-inline: 0.625rem;
+}
+
+html[data-platform="android"] .phone-navigation .sidebar-logo {
+  padding: 0 0 0 1rem;
+}
+
+.phone-navigation :is(.navigation-links, .phone-settings-link) {
+  background: hsl(var(--heroui-background));
+  padding: 0.375rem;
+  border-radius: 1.125rem;
+  margin-bottom: 0.75rem;
+}
+
+.phone-navigation .phone-settings-link {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+}
+
+.phone-navigation .phone-settings-link a {
+  flex: 1 1 auto;
+}
+
+.phone-navigation :is(.navigation-links, .phone-settings-link) a {
+  min-height: 2.75rem;
+  padding-inline: 0.625rem;
+  gap: 0.75rem;
+  font-size: 0.9375rem;
+  border-radius: 0.875rem;
+}
+
+.phone-navigation [aria-current="page"] {
+  background: hsl(var(--heroui-primary) / 10%);
+  color: hsl(var(--heroui-primary));
+}
+
+.phone-navigation .navigation-links svg {
+  color: hsl(var(--heroui-primary));
+}
+
+.phone-navigation :is([href="/later"], [href="/local-music"]) svg { color: #df8c36; }
+.phone-navigation :is([href="/follow"], [href="/desktop-playlists"]) svg { color: #e0657c; }
+.phone-navigation :is([href="/download-list"], [href="/history"]) svg { color: #2eac91; }
+
+html[data-platform="android"] :is(.library-actions, .library-actions > div) {
+  max-width: 100%;
+  flex-wrap: wrap;
+  gap: 0.45rem;
+}
+
+html[data-platform="android"] .library-actions input {
   min-width: 0;
-  height: 2.75rem;
-  padding: 0;
-  font-size: 0.8rem;
-  font-variant-numeric: tabular-nums;
 }
 
-.phone-controls .transport-controls > :nth-child(2) {
-  width: clamp(2.5rem, 11vw, 3rem);
+html[data-platform="android"] .local-track {
+  display: none;
+}
+
+html[data-platform="android"] .library-search {
+  gap: 0.5rem;
+}
+
+html[data-platform="android"] .library-search > :last-child {
+  min-width: 0;
+  flex: 1;
+  max-width: none;
+}
+
+html[data-platform="android"] .search-heading h1 {
+  font-size: 0.9375rem;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  overflow: hidden;
+}
+
+html[data-platform="android"] .search-heading > div {
+  padding-block: 0.625rem;
+}
+
+html[data-platform="android"] .recommend-tools {
+  margin-bottom: 0.375rem;
+  min-height: 2.875rem;
+  gap: 0.25rem;
+}
+
+html[data-platform="android"] .recommend-tools > div {
+  gap: 0.125rem;
+}
+
+html[data-platform="android"] .recommend-tools [role="tablist"] {
+  gap: clamp(0.875rem, 4.5vw, 1.5rem);
+  padding: 0;
+  background: transparent;
+}
+
+html[data-platform="android"] .recommend-tools [role="tab"] {
+  width: auto;
+  height: 2.625rem;
+  padding-inline: 0.125rem;
+  font-size: 0.9375rem;
+  font-weight: 500;
+}
+
+html[data-platform="android"] .recommend-tools .recommend-cursor {
+  display: none;
+}
+
+html[data-platform="android"] .recommend-tools [role="tab"][aria-selected="true"]::after {
+  content: "";
+  position: absolute;
+  height: 3px;
+  width: 18px;
+  bottom: 2px;
+  left: calc(50% - 9px);
+  border-radius: 2px;
+  background: hsl(var(--heroui-primary));
+}
+
+html[data-platform="android"] .recommend-tools [aria-selected="true"] [data-slot="tabContent"] {
+  font-weight: 700;
+  color: hsl(var(--heroui-primary));
+}
+
+html[data-platform="android"] .recommend-tools button:not([role="tab"]) {
+  padding-inline: 0;
+  gap: 0.125rem;
+  background: transparent;
+  font-size: 0.8125rem;
+  min-width: 2.375rem;
+  color: hsl(var(--heroui-foreground) / 72%);
+}
+
+html[data-platform="android"] .recommend-tools button.play-recommend:not([role="tab"]) {
+  color: hsl(var(--heroui-primary));
+}
+
+[data-track-tap] {
+  touch-action: manipulation;
+  -webkit-user-select: none;
+  user-select: none;
+}
+
+.phone-track {
+  gap: 0.25rem;
+  margin-right: -0.375rem;
+}
+
+.phone-track-meta {
+  color: hsl(var(--heroui-foreground) / 56%);
+}
+
+.phone-track[aria-current="true"] :is([data-track-tap], .phone-track-meta) {
+  color: hsl(var(--heroui-primary));
+}
+
+.phone-track [data-track-tap]:active {
+  opacity: 0.58;
+}
+
+.phone-track button[aria-label="操作菜单"] {
+  color: hsl(var(--heroui-foreground) / 65%);
+  width: 2.375rem;
+  height: 2.625rem;
+}
+
+.phone-track button[aria-label="操作菜单"] svg {
+  width: 1.25rem;
+  height: 1.25rem;
+}
+
+.phone-queue[role="dialog"] {
+  height: min(74dvh, 42rem);
+  border-radius: 1.5rem 1.5rem 0 0;
+}
+
+.phone-queue header {
+  padding-right: 3rem;
+}
+
+.phone-queue .phone-track {
+  margin-inline: 0.5rem 0;
+}
+
+.phone-playbar > button[aria-label="播放队列"] {
+  height: 2.75rem;
+  width: 2.75rem;
+}
+
+.phone-playbar > button[aria-label="播放队列"] svg {
+  width: 1.5rem;
+  height: 1.5rem;
 }
 
 .phone-progress {
+  position: absolute;
+  z-index: 1;
+  top: 0;
+  inset-inline: 0;
   width: 100%;
-  padding-inline: 0.15rem;
+  height: 0.75rem;
+  transform: translateY(-50%);
 }
 
 .phone-progress > :is(:first-child, :last-child) {
-  font-size: 0.65rem;
-  font-variant-numeric: tabular-nums;
+  display: none;
 }
 
-html[data-platform="android"] .shortcut-row {
-  grid-template-columns: minmax(0, 1fr) minmax(8rem, 1fr);
+.phone-progress > :nth-child(2) {
+  margin: 0;
+}
+
+.phone-progress [data-slot="track"] {
+  border: 0;
+  height: 2px;
+}
+
+@media (width <= 767px), (height <= 520px) {
+  html[data-platform="android"] .navbar-container {
+    height: 3.375rem;
+  }
+
+  html[data-platform="android"] .page-heading {
+    display: none;
+  }
+
+  html[data-platform="android"] .phone-count {
+    display: inline-block;
+    max-width: 100%;
+    min-width: 0;
+    white-space: nowrap;
+    text-overflow: ellipsis;
+    overflow: hidden;
+    font-size: 0.875rem;
+    font-weight: 500;
+    color: hsl(var(--heroui-foreground) / 65%);
+  }
+
+  html[data-platform="android"] .page-content {
+    container: page-content / inline-size;
+  }
+
+  html[data-platform="android"] :is(.remote-library, .personal-library) {
+    overflow-y: auto;
+  }
+
+  html[data-platform="android"] :is(.remote-library, .personal-library) > :last-child {
+    min-height: 9rem;
+  }
+
+  html[data-platform="android"] :is(.remote-source, .playlist-source, .library-title, .remote-tools, .personal-library .library-play) {
+    padding-block: 0;
+    margin-bottom: 0.25rem;
+    gap: 0.25rem;
+  }
+
+  html[data-platform="android"] :is(.remote-source, .playlist-source) > :first-child,
+  html[data-platform="android"] .library-title .phone-count {
+    flex: 1;
+    min-width: 0;
+  }
+
+  html[data-platform="android"] :is(.remote-source, .playlist-source) > :first-child {
+    min-width: 6rem;
+  }
+
+  html[data-platform="android"] .playlist-source > span {
+    max-width: 40%;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  html[data-platform="android"] .remote-source > span:last-child {
+    flex-basis: 100%;
+  }
+
+  html[data-platform="android"] :is(.library-filters, .library-play) {
+    width: 100%;
+    justify-content: start;
+  }
+
+  html[data-platform="android"] .library-filters > :first-child {
+    min-width: 5rem;
+    flex: 1;
+  }
+
+  html[data-platform="android"] .local-tools .library-filters > :nth-last-child(3) {
+    width: calc(100% - 6rem);
+  }
+
+  html[data-platform="android"] :is(.library-actions, .remote-source, .playlist-source) [data-slot="trigger"] {
+    box-shadow: none;
+  }
+
+  html[data-platform="android"] :is(.remote-source, .playlist-source) [data-slot="trigger"] {
+    padding-left: 0;
+    background: transparent;
+    font-weight: 600;
+  }
+
+  html[data-platform="android"] :is(.library-title, .library-play) button,
+  html[data-platform="android"] :is(.remote-source, .playlist-source) > button {
+    background: transparent;
+    padding-inline: 0.25rem;
+    height: 2.5rem;
+    min-width: 2.375rem;
+  }
+
+  html[data-platform="android"] .library-play button:first-child {
+    color: hsl(var(--heroui-primary));
+    font-size: 0.875rem;
+    padding-left: 0;
+    gap: 0.25rem;
+    margin-inline-end: auto;
+  }
+
+  html[data-platform="android"] .local-tools {
+    margin-bottom: 0.25rem;
+  }
 }
 
 /* HeroUI writes the trigger's horizontal offset inline. Center the menu below the toolbar on phones. */
@@ -258,162 +556,6 @@ html[data-platform="android"] .settings-panel {
 
 html[data-platform="android"] [role="dialog"] {
   max-width: 100vw;
-}
-
-@media (width <= 767px) {
-  html[data-platform="android"] .full-player .player-content {
-    flex-direction: column;
-    padding-block: 3.5rem 7.5rem;
-  }
-
-  html[data-platform="android"] .player-cover {
-    height: auto;
-    flex: 1 1 35%;
-    min-height: 0;
-    justify-content: center;
-    padding: 0.5rem;
-  }
-
-  html[data-platform="android"] .player-cover [data-slot="wrapper"] {
-    height: 100%;
-    max-width: 84vw !important;
-  }
-
-  html[data-platform="android"] .player-cover img {
-    height: 100% !important;
-    max-height: 45dvh;
-    width: auto !important;
-    max-width: 84vw;
-    object-fit: contain;
-  }
-
-  html[data-platform="android"] .player-lyrics {
-    padding: 0.25rem 1rem;
-    flex: 1 1 65%;
-    min-height: 0;
-  }
-
-  html[data-platform="android"] .full-player .max-w-6xl {
-    padding-inline: 1rem;
-  }
-
-  html[data-platform="android"] .full-player .max-w-2\/5 {
-    max-width: 90%;
-  }
-
-  html[data-platform="android"] .full-player .player-lyrics .right-6 {
-    right: 0;
-    bottom: 0.25rem;
-  }
-
-  html[data-platform="android"] .remote-track {
-    grid-template-columns: 2rem minmax(0, 1.5fr) minmax(0, 1fr) 2rem;
-    gap: 0.35rem;
-  }
-
-  html[data-platform="android"] .remote-track > :nth-child(n + 4):nth-child(-n + 8) {
-    display: none;
-  }
-
-  html[data-platform="android"] .local-track {
-    grid-template-columns: 2rem minmax(0, 1fr) 3rem 2rem;
-    gap: 0.35rem;
-  }
-
-  html[data-platform="android"] .local-track > :is(:nth-child(3), :nth-child(4), :nth-child(6)) {
-    display: none;
-  }
-
-  html[data-platform="android"] .library-actions {
-    flex-wrap: wrap;
-    gap: 0.45rem;
-  }
-
-  html[data-platform="android"] .library-actions > div {
-    max-width: 100%;
-    flex-wrap: wrap;
-  }
-
-  html[data-platform="android"] .library-actions input {
-    min-width: 0;
-  }
-}
-
-[data-track-tap] {
-  touch-action: manipulation;
-  -webkit-user-select: none;
-  user-select: none;
-}
-
-@media (width <= 767px) {
-  html[data-platform="android"] .page-content {
-    container: page-content / inline-size;
-  }
-
-  html[data-platform="android"] .bili-track {
-    grid-template-columns: minmax(0, 1fr) 3.25rem 2rem;
-    grid-template-areas: "song views menu" "song duration menu";
-    gap: 0 0.35rem;
-  }
-
-  html[data-platform="android"] .bili-track > :is(.track-index, .track-date, .track-author) {
-    display: none;
-  }
-
-  html[data-platform="android"] .bili-track > .track-info {
-    grid-area: song;
-  }
-
-  html[data-platform="android"] .bili-track > .track-views {
-    grid-area: views;
-  }
-
-  html[data-platform="android"] .bili-track > .track-duration {
-    grid-area: duration;
-  }
-
-  html[data-platform="android"] .bili-track > .track-menu {
-    grid-area: menu;
-  }
-
-  html[data-platform="android"] .bili-track > :is(.track-views, .track-duration) {
-    white-space: nowrap;
-    font-size: 0.75rem;
-    line-height: 1rem;
-  }
-
-  html[data-platform="android"] .bili-track .track-cover {
-    height: 2.5rem;
-    width: 2.5rem;
-  }
-
-  @container page-content (min-width: 20rem) {
-    html[data-platform="android"] .bili-track {
-      grid-template-areas: "song views duration menu";
-      grid-template-columns: minmax(0, 1fr) 3.25rem 2.75rem 2rem;
-    }
-  }
-}
-
-@media (width <= 767px) {
-  html[data-platform="android"] .browse-track {
-    grid-template-columns: 1.5rem minmax(0, 1fr) 2.75rem 2rem;
-    gap: 0.4rem;
-  }
-
-  html[data-platform="android"] .browse-track > :nth-child(n + 3):not(:nth-last-child(-n + 2)) {
-    display: none;
-  }
-
-  html[data-platform="android"] .browse-track > :first-child {
-    min-width: 0;
-  }
-
-  html[data-platform="android"] .browse-track > :nth-last-child(2) {
-    white-space: nowrap;
-    overflow: hidden;
-    font-size: 0.75rem;
-  }
 }
 
 @media (width <= 767px) {

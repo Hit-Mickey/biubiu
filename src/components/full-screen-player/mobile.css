@@ -1,0 +1,221 @@
+.phone-player {
+  --gutter: clamp(1rem, 6.25vw, 2rem);
+
+  display: grid;
+  grid-template-rows: auto minmax(0, 1fr) auto;
+  padding: clamp(0.75rem, 3dvh, 1.75rem) var(--gutter) clamp(0.5rem, 1.75dvh, 1rem);
+}
+
+.phone-ambience {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  z-index: -1;
+  background: linear-gradient(165deg, rgb(var(--cover-color) / 24%), rgb(var(--cover-color) / 3%) 88%);
+}
+
+.phone-ambience > div {
+  opacity: 0.1;
+}
+
+.dark .phone-ambience > div {
+  opacity: 0.45;
+}
+
+.phone-player-heading {
+  margin-inline: -0.875rem;
+}
+
+.phone-player-heading > button,
+.phone-player-footer button {
+  flex: none;
+  width: 2.75rem;
+  height: 2.75rem;
+  min-width: 0;
+  padding-inline: 0;
+}
+
+.phone-player-body {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: clamp(0.5rem, 2.5dvh, 1.5rem);
+  padding-block: clamp(0.5rem, 3dvh, 2rem) 0.5rem;
+  min-height: 0;
+  min-width: 0;
+}
+
+.phone-cover {
+  flex: none;
+  width: min(100%, 79vw, 44dvh, 28rem);
+  aspect-ratio: 1;
+  border-radius: 1.125rem;
+  overflow: hidden;
+  box-shadow: 0 12px 32px -12px rgb(var(--cover-color) / 58%), 0 5px 15px -8px rgb(0 0 0 / 32%);
+  background: linear-gradient(145deg, rgb(var(--cover-color) / 35%), rgb(var(--cover-color) / 10%));
+  color: rgb(var(--cover-color));
+}
+
+.phone-cover:only-child {
+  width: min(100%, 52dvh, 29rem);
+}
+
+.phone-lyrics {
+  width: 100%;
+  min-height: 0;
+  flex: 1;
+}
+
+.phone-lyrics [class*="text-white"] {
+  color: inherit;
+  filter: none;
+}
+
+.phone-lyrics .space-y-2 > div {
+  margin: 0;
+  padding-block: 0.375rem;
+  font-weight: 500;
+}
+
+.phone-lyrics .space-y-2 > .font-extrabold {
+  font-weight: 700;
+}
+
+.phone-lyrics[data-expanded="true"] .no-scrollbar {
+  padding-inline-end: 3rem;
+}
+
+.phone-lyrics .pointer-events-none.absolute {
+  right: 0;
+  bottom: 0.5rem;
+}
+
+.phone-player-footer {
+  width: min(100%, 34rem);
+  margin-inline: auto;
+}
+
+.phone-player-footer > canvas {
+  height: 1.5rem;
+  width: 100%;
+}
+
+.phone-seek {
+  display: grid;
+  width: 100%;
+  grid-template-columns: 1fr 1fr;
+  font-variant-numeric: tabular-nums;
+}
+
+.phone-seek > :nth-child(2) {
+  grid-area: 1 / 1 / 2 / 3;
+  height: 1.625rem;
+  margin: 0;
+}
+
+.phone-seek > :first-child,
+.phone-seek > :last-child {
+  justify-self: start;
+  margin: 0;
+  font-size: 0.75rem;
+}
+
+.phone-seek > :last-child {
+  justify-self: end;
+}
+
+.phone-seek [data-slot="track"] {
+  height: 0.25rem;
+  border: 0;
+  background: hsl(var(--heroui-foreground) / 14%);
+}
+
+.phone-seek :is([data-slot="filler"], [data-slot="thumb"]) {
+  background: currentcolor;
+}
+
+.phone-player-tools button {
+  font-size: 0.875rem;
+}
+
+.phone-transport {
+  margin-block: clamp(0.25rem, 1.5dvh, 1rem);
+}
+
+.phone-transport .transport-controls {
+  gap: clamp(0.5rem, 5vw, 2rem);
+}
+
+.phone-transport .transport-controls > button {
+  margin: 0;
+}
+
+.phone-transport .transport-controls > button:nth-child(2) {
+  width: 3.5rem;
+  height: 3.5rem;
+}
+
+.phone-player-tools {
+  margin-inline: -0.5rem;
+  color: hsl(var(--heroui-foreground) / 80%);
+}
+
+.phone-player-tools button svg {
+  width: 1.375rem;
+  height: 1.375rem;
+}
+
+@media (height <= 620px) {
+  .phone-cover {
+    width: min(100%, 36dvh);
+  }
+
+  .phone-player-body {
+    padding-block: 0.5rem;
+    gap: 0.5rem;
+  }
+
+  .phone-transport {
+    margin-block: 0;
+  }
+}
+
+@media (orientation: landscape) and (height <= 600px) {
+  .phone-player {
+    padding: 0.5rem 1.5rem;
+    grid-template-columns: 1fr 1.2fr;
+    column-gap: 2rem;
+  }
+
+  .phone-player-heading, .phone-player-footer {
+    grid-column: 2;
+  }
+
+  .phone-player-body {
+    display: contents;
+  }
+
+  .phone-player-body .phone-cover {
+    grid-area: 1 / 1 / 4 / 2;
+    place-self: center center;
+    width: min(100%, 78dvh);
+  }
+
+  .phone-lyrics {
+    grid-area: 2 / 2;
+  }
+
+  .phone-lyrics[data-expanded="true"] {
+    grid-area: 1 / 1 / 4 / 2;
+  }
+
+  .phone-player-footer {
+    grid-row: 3;
+  }
+
+  .phone-player-tools button, .phone-transport .transport-controls button {
+    width: 2.375rem;
+    height: 2.375rem;
+  }
+}

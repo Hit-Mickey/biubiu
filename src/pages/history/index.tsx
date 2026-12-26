@@ -257,7 +257,7 @@ const History = () => {
     <ScrollContainer enableBackToTop ref={scrollerRef} className="h-full w-full px-4">
       <div className="mb-2">
         <div className="flex items-center justify-between">
-          <h1>历史记录</h1>
+          <h1 className="page-heading">历史记录</h1>
           <div className="flex items-center justify-end space-x-2">
             <Switch
               size="sm"

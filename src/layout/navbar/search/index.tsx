@@ -1,4 +1,4 @@
-import React, { useRef, useState } from "react";
+import React, { useLayoutEffect, useRef, useState } from "react";
 import { useLocation, useNavigate } from "react-router";
 
 import { addToast, Chip, Input, Listbox, ListboxItem } from "@heroui/react";
@@ -15,9 +15,10 @@ import { useUser } from "@/store/user";
 
 interface SearchInputProps {
   onFocusChange?: (focused: boolean) => void;
+  onSubmit?: VoidFunction;
 }
 
-const SearchInput: React.FC<SearchInputProps> = ({ onFocusChange }) => {
+const SearchInput: React.FC<SearchInputProps> = ({ onFocusChange, onSubmit }) => {
   const navigate = useNavigate();
   const user = useUser(s => s.user);
 
@@ -35,6 +36,11 @@ const SearchInput: React.FC<SearchInputProps> = ({ onFocusChange }) => {
   const [value, setValue] = useState(keyword);
   const target = parseBiliSearch(value);
   const direct = target && target.kind !== "unsupported";
+
+  useLayoutEffect(() => {
+    // The phone search field is mounted in response to a tap on the search button.
+    if (inputRef.current?.closest(".phone-search")) inputRef.current.focus();
+  }, []);
 
   useClickAway(() => {
     setOpen(false);
@@ -66,6 +72,7 @@ const SearchInput: React.FC<SearchInputProps> = ({ onFocusChange }) => {
       navigate("/search");
     }
     setOpen(false);
+    onSubmit?.();
   };
 
   const handleBlur = (e: React.FocusEvent<HTMLInputElement>) => {

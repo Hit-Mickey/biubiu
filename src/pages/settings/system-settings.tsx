@@ -327,6 +327,26 @@ export const SystemSettingsTab = ({
           />
         </div>
       )}
+      {window.electron.getPlatform() === "android" && (
+        <div className="flex min-w-0 items-center justify-between gap-4">
+          <div className="min-w-0 space-y-1">
+            <div className="text-medium font-medium">双击播放歌曲</div>
+            <div className="text-sm text-zinc-500">默认轻点播放。开启后需连续轻点两次。</div>
+          </div>
+          <Controller
+            control={control}
+            name="doubleTapToPlay"
+            render={({ field }) => (
+              <Switch
+                aria-label="双击播放歌曲"
+                disableAnimation
+                isSelected={field.value}
+                onValueChange={field.onChange}
+              />
+            )}
+          />
+        </div>
+      )}
       {/* 播放记录上报 */}
       <div className="settings-row flex w-full min-w-0 items-center justify-between">
         <div className="settings-row-label mr-6 min-w-0 space-y-1">

@@ -40,7 +40,14 @@ const UserFeed = () => {
   };
 
   const button = (
-    <Button isIconOnly size="sm" variant="light" onPress={handleOpen} className="hover:text-primary">
+    <Button
+      aria-label="动态"
+      isIconOnly
+      size="sm"
+      variant="light"
+      onPress={handleOpen}
+      className="navbar-feed hover:text-primary"
+    >
       <RiTeamLine size={20} />
     </Button>
   );

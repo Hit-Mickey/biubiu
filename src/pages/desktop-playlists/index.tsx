@@ -5,12 +5,12 @@ import { RiAddLine, RiDeleteBinLine, RiEditLine, RiPlayFill, RiPlayListAddLine }
 import { useRequest } from "ahooks";
 
 import { detectPlatform } from "@/bridge/env";
-import { formatNumber } from "@/common/utils/number";
-import { trackPressProps } from "@/common/utils/track-press";
 import Empty from "@/components/empty";
 import IconButton from "@/components/icon-button";
 import LocatePlayingButton from "@/components/locate-playing-button";
+import AndroidTrack from "@/components/music-list-item/android-track";
 import { MobileTrackMenu } from "@/components/music-list-item/operation";
+import { useLibraryTools } from "@/components/music-list-item/use-library-tools";
 import { type ScrollRefObject } from "@/components/scroll-container";
 import { VirtualList } from "@/components/virtual-list";
 import {
@@ -35,7 +35,7 @@ import { useUser } from "@/store/user";
 
 import PlaylistEditor from "./playlist-editor";
 
-const RowHeight = 44;
+const RowHeight = detectPlatform() === "android" ? 64 : 44;
 const ExternalImport = lazy(() => import("./external-import"));
 const FavoriteSync = lazy(() => import("./favorite-sync"));
 const notifyError = (e: unknown) =>
@@ -46,7 +46,7 @@ const queueKey = (item: PlayItem) => {
 };
 
 export default function DesktopPlaylistsPage() {
-  const android = detectPlatform() === "android";
+  const { android, showTools, toggle } = useLibraryTools("创建、导入与管理歌单");
   const [id, setId] = useState<string>();
   const scrollRef = useRef<ScrollRefObject | null>(null);
   const { data, error, refresh } = useRequest(() => readPlaylistPage(id), { refreshDeps: [id] });
@@ -140,27 +140,29 @@ export default function DesktopPlaylistsPage() {
   };
 
   return (
-    <section aria-label="我的歌单" className="flex h-full min-h-0 flex-col px-4">
-      <header className="flex min-h-10 shrink-0 flex-wrap items-center justify-between gap-2">
-        <h1 className="font-medium">我的歌单</h1>
-        <div className="flex flex-wrap gap-2">
-          <Button
-            size="sm"
-            variant="flat"
-            startContent={<RiAddLine size={16} />}
-            isDisabled={!data}
-            onPress={() => setEditor({ kind: "normal" })}
-          >
-            新建歌单
-          </Button>
-          <Button size="sm" variant="flat" isDisabled={!data} onPress={() => setEditor({ kind: "dynamic" })}>
-            新建动态歌单
-          </Button>
-          <Button size="sm" variant="flat" isDisabled={!data} onPress={() => setExternal(true)}>
-            导入外部歌单
-          </Button>
-        </div>
-      </header>
+    <section aria-label="我的歌单" className="personal-library flex h-full min-h-0 flex-col px-4">
+      {(!list || showTools) && (
+        <header className="library-title flex min-h-10 shrink-0 flex-wrap items-center justify-between gap-2">
+          <h1 className="page-heading font-medium">我的歌单</h1>
+          <div className="flex flex-wrap gap-2">
+            <Button
+              size="sm"
+              variant="flat"
+              startContent={<RiAddLine size={16} />}
+              isDisabled={!data}
+              onPress={() => setEditor({ kind: "normal" })}
+            >
+              新建歌单
+            </Button>
+            <Button size="sm" variant="flat" isDisabled={!data} onPress={() => setEditor({ kind: "dynamic" })}>
+              新建动态歌单
+            </Button>
+            <Button size="sm" variant="flat" isDisabled={!data} onPress={() => setExternal(true)}>
+              导入外部歌单
+            </Button>
+          </div>
+        </header>
+      )}
       {error ? (
         <div className="m-auto text-center" role="alert">
           <p className="mb-2 text-sm">歌单读取失败：{error.message}</p>
@@ -174,7 +176,7 @@ export default function DesktopPlaylistsPage() {
         <Empty title="还没有本地歌单。新建一个歌单，从播放队列添加歌曲。" />
       ) : (
         <>
-          <div className="flex shrink-0 flex-wrap items-center gap-2 pt-3 pb-2">
+          <div className="playlist-source flex shrink-0 flex-wrap items-center gap-2 pt-3 pb-2">
             <Select
               size="sm"
               className="w-52"
@@ -191,28 +193,33 @@ export default function DesktopPlaylistsPage() {
                 </SelectItem>
               )}
             </Select>
-            <IconButton
-              tooltip="编辑歌单"
-              aria-label="编辑歌单"
-              variant="flat"
-              onPress={() => setEditor({ kind: list.kind, list })}
-            >
-              <RiEditLine size={17} />
-            </IconButton>
-            <IconButton tooltip="删除歌单" aria-label="删除歌单" variant="flat" onPress={removeList}>
-              <RiDeleteBinLine size={17} />
-            </IconButton>
+            {showTools && (
+              <IconButton
+                tooltip="编辑歌单"
+                aria-label="编辑歌单"
+                variant="flat"
+                onPress={() => setEditor({ kind: list.kind, list })}
+              >
+                <RiEditLine size={17} />
+              </IconButton>
+            )}
+            {showTools && (
+              <IconButton tooltip="删除歌单" aria-label="删除歌单" variant="flat" onPress={removeList}>
+                <RiDeleteBinLine size={17} />
+              </IconButton>
+            )}
             <span className="text-default-500 text-xs">
               {list.kind === "normal" ? "普通歌单" : `动态歌单 · ${list.sourceIds.length} 个来源`} ·{" "}
               {data.tracks.length} 首
             </span>
-            {list.kind === "normal" && (
+            {toggle}
+            {showTools && list.kind === "normal" && (
               <Button size="sm" variant="light" onPress={() => setSync(true)}>
                 {list.favorite ? `同步收藏夹：${list.favorite.title}` : "关联 B 站收藏夹"}
               </Button>
             )}
           </div>
-          <div className="flex shrink-0 flex-wrap items-center gap-2 py-2">
+          <div className="library-play flex shrink-0 flex-wrap items-center gap-2 py-2">
             <Button
               size="sm"
               color="primary"
@@ -238,18 +245,19 @@ export default function DesktopPlaylistsPage() {
               scrollRef={scrollRef}
               rowHeight={RowHeight}
             />
-            {list.kind === "normal" ? (
-              <>
-                <Button size="sm" variant="flat" isDisabled={!queueSize} onPress={() => addQueue(false)}>
-                  加入当前曲目
-                </Button>
-                <Button size="sm" variant="flat" isDisabled={!queueSize} onPress={() => addQueue(true)}>
-                  从播放队列加曲（{queueSize}）
-                </Button>
-              </>
-            ) : (
-              <span className="text-default-500 text-xs">按来源顺序实时合并；请在来源歌单中增减曲目。</span>
-            )}
+            {showTools &&
+              (list.kind === "normal" ? (
+                <>
+                  <Button size="sm" variant="flat" isDisabled={!queueSize} onPress={() => addQueue(false)}>
+                    加入当前曲目
+                  </Button>
+                  <Button size="sm" variant="flat" isDisabled={!queueSize} onPress={() => addQueue(true)}>
+                    从播放队列加曲（{queueSize}）
+                  </Button>
+                </>
+              ) : (
+                <span className="text-default-500 text-xs">按来源顺序实时合并；请在来源歌单中增减曲目。</span>
+              ))}
           </div>
           <VirtualList
             key={list.id}
@@ -266,78 +274,79 @@ export default function DesktopPlaylistsPage() {
                 }
               />
             }
-            renderItem={(track, row) => (
-              <div
-                {...trackPressProps(() => send([track], "play-one"), "none")}
-                aria-current={row.index === activeTrackIndex || undefined}
-                className="hover:bg-content2 aria-[current=true]:bg-primary/15 aria-[current=true]:text-primary flex h-11 items-center gap-3 rounded-md px-2 text-sm"
-              >
-                <span className="text-default-400 w-7 text-right text-xs">{row.index + 1}</span>
-                <span className="min-w-0 flex-1 truncate" title={track.title}>
-                  {track.type === "mv" && track.pageTitle ? `${track.title} · ${track.pageTitle}` : track.title}
-                </span>
-                <span className="text-default-500 text-xs">
-                  {track.source === "local"
-                    ? "本地"
-                    : track.source === "webdav"
-                      ? "WebDAV"
-                      : android
-                        ? `${formatNumber(track.playCount) ?? "—"} 播放`
-                        : "B 站"}
-                </span>
-                {android ? (
-                  <MobileTrackMenu
-                    owner={track.source ? undefined : track}
-                    items={[
-                      { key: "queue", label: "加入播放队列", icon: <RiPlayListAddLine size={16} /> },
-                      ...(list.kind === "normal"
-                        ? [
-                            {
-                              key: "remove",
-                              label: "从歌单移除",
-                              color: "danger" as const,
-                              icon: <RiDeleteBinLine size={16} />,
-                            },
-                          ]
-                        : []),
-                    ]}
-                    onAction={key => {
-                      if (key === "queue") void send([track], "queue");
-                      if (key === "remove") void removePlaylistTrack(list.id, trackKey(track)).catch(notifyError);
-                    }}
-                  />
-                ) : (
-                  <>
-                    {" "}
+            renderItem={(track, row) => {
+              const title =
+                track.type === "mv" && track.pageTitle ? `${track.title} · ${track.pageTitle}` : track.title;
+              const source = track.source === "local" ? "本地" : track.source === "webdav" ? "WebDAV" : "B 站";
+              if (android)
+                return (
+                  <AndroidTrack
+                    title={title}
+                    artist={source}
+                    views={track.source ? undefined : track.playCount}
+                    current={row.index === activeTrackIndex}
+                    onPlay={() => send([track], "play-one")}
+                  >
+                    <MobileTrackMenu
+                      owner={track.source ? undefined : track}
+                      items={[
+                        { key: "queue", label: "加入播放队列", icon: <RiPlayListAddLine size={16} /> },
+                        ...(list.kind === "normal"
+                          ? [
+                              {
+                                key: "remove",
+                                label: "从歌单移除",
+                                color: "danger" as const,
+                                icon: <RiDeleteBinLine size={16} />,
+                              },
+                            ]
+                          : []),
+                      ]}
+                      onAction={key => {
+                        if (key === "queue") void send([track], "queue");
+                        if (key === "remove") void removePlaylistTrack(list.id, trackKey(track)).catch(notifyError);
+                      }}
+                    />
+                  </AndroidTrack>
+                );
+              return (
+                <div
+                  aria-current={row.index === activeTrackIndex || undefined}
+                  className="hover:bg-content2 aria-[current=true]:bg-primary/15 aria-[current=true]:text-primary flex h-11 items-center gap-3 rounded-md px-2 text-sm"
+                >
+                  <span className="text-default-400 w-7 text-right text-xs">{row.index + 1}</span>
+                  <span className="min-w-0 flex-1 truncate" title={track.title}>
+                    {title}
+                  </span>
+                  <span className="text-default-500 text-xs">{source}</span>
+                  <IconButton
+                    aria-label={`播放 ${track.title}`}
+                    tooltip="播放"
+                    isDisabled={resolving}
+                    onPress={() => send([track], "play-one")}
+                  >
+                    <RiPlayFill size={16} />
+                  </IconButton>
+                  <IconButton
+                    aria-label={`入队 ${track.title}`}
+                    tooltip="加入播放队列"
+                    isDisabled={resolving}
+                    onPress={() => send([track], "queue")}
+                  >
+                    <RiPlayListAddLine size={16} />
+                  </IconButton>
+                  {list.kind === "normal" && (
                     <IconButton
-                      aria-label={`播放 ${track.title}`}
-                      tooltip="播放"
-                      isDisabled={resolving}
-                      onPress={() => send([track], "play-one")}
+                      aria-label={`移除 ${track.title}`}
+                      tooltip="仅从本歌单移除"
+                      onPress={() => removePlaylistTrack(list.id, trackKey(track)).catch(notifyError)}
                     >
-                      <RiPlayFill size={16} />
+                      <RiDeleteBinLine size={16} />
                     </IconButton>
-                    <IconButton
-                      aria-label={`入队 ${track.title}`}
-                      tooltip="加入播放队列"
-                      isDisabled={resolving}
-                      onPress={() => send([track], "queue")}
-                    >
-                      <RiPlayListAddLine size={16} />
-                    </IconButton>
-                    {list.kind === "normal" && (
-                      <IconButton
-                        aria-label={`移除 ${track.title}`}
-                        tooltip="仅从本歌单移除"
-                        onPress={() => removePlaylistTrack(list.id, trackKey(track)).catch(notifyError)}
-                      >
-                        <RiDeleteBinLine size={16} />
-                      </IconButton>
-                    )}
-                  </>
-                )}
-              </div>
-            )}
+                  )}
+                </div>
+              );
+            }}
           />
         </>
       )}

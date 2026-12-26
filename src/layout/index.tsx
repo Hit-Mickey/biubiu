@@ -1,4 +1,4 @@
-import { lazy, Suspense, useEffect } from "react";
+import { lazy, Suspense, useEffect, useRef, useState } from "react";
 import { ErrorBoundary } from "react-error-boundary";
 import { Outlet, useLocation } from "react-router";
 
@@ -24,14 +24,18 @@ import SideNav from "./side";
 
 import "./android.css";
 
+const android = window.electron.getPlatform() === "android";
 const FavoritesSelectModal = lazy(() => import("@/components/favorites-select-modal"));
-const FullScreenPlayer = lazy(() => import("@/components/full-screen-player"));
+const FullScreenPlayer = android
+  ? lazy(() => import("@/components/full-screen-player/mobile"))
+  : lazy(() => import("@/components/full-screen-player"));
 const PlayListDrawer = lazy(() => import("@/components/music-playlist-drawer"));
 const PlaybackLinesPanel = lazy(() => import("@/components/playback-lines-button/panel"));
 const ReleaseNoteModal = lazy(() => import("@/components/release-note-modal"));
 const VideoPagesDownloadSelectModal = lazy(() => import("@/components/video-pages-download-select-modal"));
 
-const android = window.electron.getPlatform() === "android";
+const phoneQuery = android ? window.matchMedia?.("(max-width: 767px), (max-height: 520px)") : undefined;
+
 function PlayerOverlays() {
   const [favorites, downloads, release, playlist, fullScreen, playbackLines] = useModalStore(
     useShallow(state => [
@@ -81,17 +85,38 @@ function PlayerOverlays() {
 const Layout = () => {
   const updateUser = useUser(state => state.updateUser);
   const location = useLocation();
+  const [phone, setPhone] = useState(Boolean(phoneQuery?.matches));
+  const [panel, setPanel] = useState<"menu" | "search">();
+  const panelRef = useRef(panel);
+  panelRef.current = panel;
+  useEffect(() => {
+    if (!phoneQuery) return;
+    const resize = () => {
+      setPanel(undefined);
+      setPhone(phoneQuery.matches);
+    };
+    phoneQuery.addEventListener("change", resize);
+    return () => phoneQuery.removeEventListener("change", resize);
+  }, []);
+
+  useEffect(() => {
+    setPanel(undefined);
+  }, [location.key]);
+
   useEffect(() => {
     if (!android) return;
     const sub = onBackButtonPress(() => {
       const top = Array.from(document.querySelectorAll<HTMLElement>('[role="dialog"], [role="menu"], [role="listbox"]'))
         .filter(el => el.getClientRects().length)
         .at(-1);
-      if (top && !top.classList.contains("full-player")) {
+      if (top?.classList.contains("phone-navigation") || top?.closest(".phone-search")) {
+        setPanel(undefined);
+      } else if (top && !top.classList.contains("full-player")) {
         (document.activeElement ?? top).dispatchEvent(
           new KeyboardEvent("keydown", { key: "Escape", code: "Escape", bubbles: true }),
         );
       } else if (useModalStore.getState().isFullScreenPlayerOpen) useModalStore.getState().closeFullScreenPlayer();
+      else if (panelRef.current) setPanel(undefined);
       else if (window.history.state?.idx > 0) window.history.back();
       else void invoke("android_background");
     });
@@ -116,10 +141,10 @@ const Layout = () => {
     >
       <div className="flex h-full flex-col">
         <div className="main-workspace flex min-h-0 w-full flex-1">
-          <SideNav />
+          <SideNav drawer={phone ? { isOpen: panel === "menu", onClose: () => setPanel(undefined) } : undefined} />
           <div className="flex min-h-0 min-w-0 flex-1 flex-col">
-            <div className="h-16 flex-none">
-              <Navbar />
+            <div className="navbar-container h-16 flex-none">
+              <Navbar phone={phone} searching={panel === "search"} onPanelChange={setPanel} />
             </div>
             <div className="page-content min-h-0 flex-1 overflow-hidden">
               <Suspense fallback={null}>

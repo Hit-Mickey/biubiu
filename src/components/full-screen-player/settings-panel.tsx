@@ -18,7 +18,7 @@ const FullScreenPlayerSettingsPanel = ({ isUiVisible = true }: { isUiVisible?: b
     })),
   );
   const playItem = list.find(item => item.id === playId);
-  const isLocal = playItem?.source === "local";
+  const isLocal = playItem?.source === "local" && window.electron.getPlatform() !== "android";
   const {
     showLyrics,
     showSpectrum,

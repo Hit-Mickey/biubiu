@@ -23,6 +23,7 @@ interface AppSettings {
   autoStart: boolean;
   audioQuality: AudioQuality;
   mixWithOtherApps: boolean;
+  doubleTapToPlay: boolean;
   hiddenMenuKeys: string[];
   displayMode: "card" | "list" | "compact";
   ffmpegPath?: string;

@@ -1,14 +1,23 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 
-import { addToast, Button, Select, SelectItem } from "@heroui/react";
-import { RiDeleteBinLine, RiFolderAddLine, RiPlayFill, RiPlayListAddLine, RiRefreshLine } from "@remixicon/react";
+import { addToast, Button, Input, Select, SelectItem } from "@heroui/react";
+import {
+  RiDeleteBinLine,
+  RiFolderAddLine,
+  RiPlayFill,
+  RiPlayListAddLine,
+  RiRefreshLine,
+  RiSearchLine,
+} from "@remixicon/react";
 import { useVirtualizer } from "@tanstack/react-virtual";
 import { useLocalStorageState } from "ahooks";
 
+import { detectPlatform } from "@/bridge/env";
 import { localMediaUrl } from "@/common/utils/local-media-url";
 import Empty from "@/components/empty";
 import IconButton from "@/components/icon-button";
 import LocatePlayingButton from "@/components/locate-playing-button";
+import { useLibraryTools } from "@/components/music-list-item/use-library-tools";
 import ScrollContainer, { type ScrollRefObject } from "@/components/scroll-container";
 import SearchButton from "@/components/search-button";
 import TrackSort from "@/components/track-sort";
@@ -19,7 +28,7 @@ import { useSettings } from "@/store/settings";
 
 import LocalMusicItemRow from "./item";
 
-const rowHeight = 42;
+const rowHeight = detectPlatform() === "android" ? 64 : 42;
 
 function playItemFromFile(song: LocalMusicItem) {
   return {
@@ -49,6 +58,10 @@ const LocalMusicPage = () => {
   const handledRefresh = useRef(0);
   const [orders, setOrders] = useLocalStorageState<Record<string, SortOrder>>("local-music-sort", { defaultValue: {} });
   const order = orders?.[selectedDir] ?? defaultSort;
+  const { android, showTools, toggle } = useLibraryTools(
+    "搜索、排序与目录管理",
+    Boolean(keyword) || selectedDir !== "all" || order.key !== "default",
+  );
 
   useEffect(() => {
     let active = true;
@@ -192,16 +205,22 @@ const LocalMusicPage = () => {
 
   return (
     <ScrollContainer ref={scrollRef} enableBackToTop className="h-full w-full px-4">
-      <div className="library-actions mb-2 flex items-center justify-between">
-        <h1 className="flex items-center space-x-1">本地音乐</h1>
+      <div className="library-actions library-title mb-2 flex items-center justify-between">
+        <h1 className="page-heading flex items-center space-x-1">本地音乐</h1>
+        {android && (
+          <span className="phone-count">
+            {keyword || (selectedDir !== "all" && getDirName(selectedDir)) || "全部目录"} · {filtered.length} 首
+          </span>
+        )}
         <div className="flex items-center space-x-1">
           <Button size="sm" variant="flat" startContent={<RiFolderAddLine size={18} />} onPress={addDirectory}>
             添加目录
           </Button>
+          {toggle}
         </div>
       </div>
-      <div className="library-actions mb-3 flex items-center justify-between gap-2">
-        <div className="flex items-center gap-2">
+      <div className="library-actions local-tools mb-3 flex items-center justify-between gap-2">
+        <div className="library-play flex items-center gap-2">
           {Boolean(filtered.length) && (
             <Button
               color="primary"
@@ -214,7 +233,14 @@ const LocalMusicPage = () => {
           )}
 
           {Boolean(filtered.length) && (
-            <IconButton size="md" variant="flat" color="default" tooltip="添加到播放列表" onPress={addAllToPlaylist}>
+            <IconButton
+              size="md"
+              variant="flat"
+              color="default"
+              tooltip="添加到播放列表"
+              aria-label="添加到播放列表"
+              onPress={addAllToPlaylist}
+            >
               <RiPlayListAddLine size={18} />
             </IconButton>
           )}
@@ -233,55 +259,67 @@ const LocalMusicPage = () => {
             />
           )}
         </div>
-        <div className="flex flex-wrap items-center justify-end gap-2">
-          <SearchButton
-            onSearch={val => {
-              setKeyword(val);
-            }}
-          />
-          <TrackSort listSort={order} setSort={next => setOrders(prev => ({ ...prev, [selectedDir]: next }))} />
-          <Select
-            aria-label="本地音乐目录"
-            className="w-[200px] max-w-full"
-            disallowEmptySelection
-            listboxProps={{
-              color: "primary",
-              hideSelectedIcon: true,
-            }}
-            items={[
-              { key: "all", label: "全部目录" },
-              ...(localDirs || []).map(dir => ({ key: dir, label: getDirName(dir) })),
-            ]}
-            selectedKeys={[selectedDir]}
-            onSelectionChange={keys => {
-              const v = Array.from(keys as Set<string>)[0];
-              setSelectedDir(v);
-            }}
-          >
-            {item => <SelectItem key={item.key}>{item.label as string}</SelectItem>}
-          </Select>
-          <IconButton
-            variant="flat"
-            size="md"
-            color="default"
-            tooltip="刷新"
-            isLoading={scanning}
-            isDisabled={scanning || !localDirs?.length}
-            onPress={() => setRefresh(n => n + 1)}
-          >
-            <RiRefreshLine size={18} />
-          </IconButton>
-          <IconButton
-            tooltip="移除当前目录"
-            size="md"
-            variant="flat"
-            color="default"
-            isDisabled={scanning || selectedDir === "all"}
-            onPress={removeSelectedDirectory}
-          >
-            <RiDeleteBinLine size={18} />
-          </IconButton>
-        </div>
+        {showTools && (
+          <div className="library-filters flex flex-wrap items-center justify-end gap-2">
+            {android ? (
+              <Input
+                aria-label="搜索本地歌曲"
+                placeholder="搜索歌曲"
+                size="sm"
+                isClearable
+                startContent={<RiSearchLine size={16} />}
+                value={keyword}
+                onValueChange={setKeyword}
+              />
+            ) : (
+              <SearchButton onSearch={setKeyword} />
+            )}
+            <TrackSort listSort={order} setSort={next => setOrders(prev => ({ ...prev, [selectedDir]: next }))} />
+            <Select
+              aria-label="本地音乐目录"
+              className="w-[200px] max-w-full"
+              disallowEmptySelection
+              listboxProps={{
+                color: "primary",
+                hideSelectedIcon: true,
+              }}
+              items={[
+                { key: "all", label: "全部目录" },
+                ...(localDirs || []).map(dir => ({ key: dir, label: getDirName(dir) })),
+              ]}
+              selectedKeys={[selectedDir]}
+              onSelectionChange={keys => {
+                const v = Array.from(keys as Set<string>)[0];
+                setSelectedDir(v);
+              }}
+            >
+              {item => <SelectItem key={item.key}>{item.label as string}</SelectItem>}
+            </Select>
+            <IconButton
+              variant="flat"
+              size="md"
+              color="default"
+              tooltip="刷新"
+              aria-label="刷新目录"
+              isLoading={scanning}
+              isDisabled={scanning || !localDirs?.length}
+              onPress={() => setRefresh(n => n + 1)}
+            >
+              <RiRefreshLine size={18} />
+            </IconButton>
+            <IconButton
+              tooltip="移除当前目录"
+              aria-label="移除当前目录"
+              size="md"
+              variant="flat"
+              color="default"
+              isDisabled={scanning || selectedDir === "all"}
+              onPress={removeSelectedDirectory}
+            >
+              <RiDeleteBinLine size={18} />
+            </IconButton>
+          </div>
+        )}
       </div>
       <div className="text-foreground-500 local-track grid w-full grid-cols-[40px_minmax(0,1fr)_100px_100px_100px_100px_40px] items-center gap-4 rounded-md px-2 py-1 text-xs">
         <div className="text-center">#</div>

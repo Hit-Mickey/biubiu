@@ -1,11 +1,14 @@
 import clx from "classnames";
 
+import { detectPlatform } from "@/bridge/env";
+
 interface Props {
   className?: string;
   isCompact?: boolean;
 }
 
 const HistoryListHeader = ({ className, isCompact }: Props) => {
+  if (detectPlatform() === "android") return null;
   const gridCols = isCompact ? "grid-cols-[40px_1fr_150px_150px_150px_40px]" : "grid-cols-[40px_1fr_150px_150px_40px]";
 
   return (

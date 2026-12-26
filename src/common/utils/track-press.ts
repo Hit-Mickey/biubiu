@@ -1,6 +1,7 @@
 import type { KeyboardEvent, MouseEvent } from "react";
 
 import { detectPlatform } from "@/bridge/env";
+import { useSettings } from "@/store/settings";
 
 const tapInterval = 420;
 const tapRadius = 26;
@@ -48,11 +49,12 @@ export function trackPressProps(
         at - previous.at <= tapInterval &&
         Math.hypot(x - previous.x, y - previous.y) <= tapRadius
       ) {
-        play();
+        if (useSettings.getState().doubleTapToPlay) play();
         return;
       }
       firstTap = { row, at, x, y };
       expiry = setTimeout(forgetTap, tapInterval);
+      if (!useSettings.getState().doubleTapToPlay) play();
     },
     onKeyDownCapture(event: KeyboardEvent<Element>) {
       if (event.target !== event.currentTarget || event.repeat || (event.key !== "Enter" && event.key !== " ")) return;

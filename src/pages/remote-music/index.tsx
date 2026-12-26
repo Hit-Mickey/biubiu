@@ -15,10 +15,12 @@ import { useLocalStorageState, useRequest } from "ahooks";
 
 import type { WebDavList, WebDavTrack } from "@shared/webdav";
 
+import { detectPlatform } from "@/bridge/env";
 import { PlayMode } from "@/common/constants/audio";
 import Empty from "@/components/empty";
 import IconButton from "@/components/icon-button";
 import LocatePlayingButton from "@/components/locate-playing-button";
+import { useLibraryTools } from "@/components/music-list-item/use-library-tools";
 import { type ScrollRefObject } from "@/components/scroll-container";
 import TrackSort from "@/components/track-sort";
 import { defaultSort, sortTracks, type SortOrder } from "@/components/track-sort/order";
@@ -32,7 +34,7 @@ import WebDavPreferencesModal from "./preferences";
 import { RemoteTrackRow, RemoteTracksHeader } from "./tracks";
 import { webDavErrorMessage } from "./utils";
 
-const RowHeight = 44;
+const RowHeight = detectPlatform() === "android" ? 64 : 44;
 
 function notifyError(error: unknown) {
   addToast({ title: webDavErrorMessage(error), color: "danger" });
@@ -60,6 +62,10 @@ const RemoteMusicPage = () => {
 
   const list = data?.lists.find(item => item.id === listId) ?? data?.lists[0];
   const listSort = (list && sortOrders?.[list.id]) || defaultSort;
+  const { android, showTools, toggle } = useLibraryTools(
+    "搜索、排序与远程列表管理",
+    Boolean(keyword) || listSort.key !== "default",
+  );
   const filtered = useMemo(() => {
     if (!list) return [];
     const needle = keyword.trim().toLowerCase();
@@ -205,24 +211,26 @@ const RemoteMusicPage = () => {
   };
 
   return (
-    <section className="flex h-full min-h-0 flex-col px-4" aria-label="WebDAV 远程列表">
-      <div className="library-actions flex min-h-10 shrink-0 items-center justify-between gap-3">
-        <h1 className="font-medium">远程列表</h1>
-        <div className="flex items-center gap-2">
-          <Button size="sm" variant="flat" startContent={<RiAddLine size={18} />} onPress={() => setEditor({})}>
-            新建 WebDAV 列表
-          </Button>
-          <IconButton
-            aria-label="WebDAV 设置"
-            tooltip="WebDAV 设置"
-            variant="flat"
-            isDisabled={!data}
-            onPress={() => setSettingsOpen(true)}
-          >
-            <RiSettings3Line size={18} />
-          </IconButton>
+    <section className="remote-library flex h-full min-h-0 flex-col px-4" aria-label="WebDAV 远程列表">
+      {(!list || showTools) && (
+        <div className="library-actions library-title flex min-h-10 shrink-0 items-center justify-between gap-3">
+          <h1 className="page-heading font-medium">远程列表</h1>
+          <div className="flex items-center gap-2">
+            <Button size="sm" variant="flat" startContent={<RiAddLine size={18} />} onPress={() => setEditor({})}>
+              新建 WebDAV 列表
+            </Button>
+            <IconButton
+              aria-label="WebDAV 设置"
+              tooltip="WebDAV 设置"
+              variant="flat"
+              isDisabled={!data}
+              onPress={() => setSettingsOpen(true)}
+            >
+              <RiSettings3Line size={18} />
+            </IconButton>
+          </div>
         </div>
-      </div>
+      )}
       {!data ? (
         <div className="flex flex-1 items-center justify-center">
           {error ? (
@@ -237,7 +245,7 @@ const RemoteMusicPage = () => {
         <Empty title="添加 WebDAV 服务器上的音乐目录，即可播放其中的歌曲。" />
       ) : (
         <>
-          <div className="flex shrink-0 flex-wrap items-center gap-2 pt-3 pb-2">
+          <div className="remote-source flex shrink-0 flex-wrap items-center gap-2 pt-3 pb-2">
             <Select
               aria-label="选择远程列表"
               size="sm"
@@ -251,6 +259,7 @@ const RemoteMusicPage = () => {
             >
               {item => <SelectItem key={item.id}>{item.name}</SelectItem>}
             </Select>
+            {android && !showTools && <span className="phone-count">{filtered.length} 首</span>}
             <IconButton
               aria-label="更新远程列表"
               tooltip={`最近更新 ${new Date(list.syncedAt).toLocaleString("zh-CN", { hour12: false })}`}
@@ -260,32 +269,39 @@ const RemoteMusicPage = () => {
             >
               <RiRefreshLine size={18} />
             </IconButton>
-            <IconButton
-              aria-label="编辑远程列表"
-              tooltip="编辑远程列表"
-              variant="flat"
-              onPress={() => setEditor({ list })}
-            >
-              <RiEditLine size={18} />
-            </IconButton>
-            <IconButton aria-label="移除远程列表" tooltip="移除远程列表" variant="flat" onPress={deleteList}>
-              <RiDeleteBinLine size={18} />
-            </IconButton>
-            <span className="text-default-500 ml-2 text-xs">{list.tracks.length} 首歌曲</span>
-            <span
-              className="text-default-500 min-w-0 flex-1 truncate text-xs"
-              title={`${list.url} · ${list.directory || "/"}`}
-            >
-              {new URL(list.url).host} · {list.directory || "/"}
-            </span>
+            {showTools && (
+              <IconButton
+                aria-label="编辑远程列表"
+                tooltip="编辑远程列表"
+                variant="flat"
+                onPress={() => setEditor({ list })}
+              >
+                <RiEditLine size={18} />
+              </IconButton>
+            )}
+            {showTools && (
+              <IconButton aria-label="移除远程列表" tooltip="移除远程列表" variant="flat" onPress={deleteList}>
+                <RiDeleteBinLine size={18} />
+              </IconButton>
+            )}
+            {toggle}
+            <span className="page-heading text-default-500 ml-2 text-xs">{list.tracks.length} 首歌曲</span>
+            {(showTools || keyword) && (
+              <span
+                className="text-default-500 min-w-0 flex-1 truncate text-xs"
+                title={`${list.url} · ${list.directory || "/"}`}
+              >
+                {showTools ? `${new URL(list.url).host} · ${list.directory || "/"}` : `搜索「${keyword}」`}
+              </span>
+            )}
           </div>
           {list.error && (
             <p className="text-danger bg-danger-50 mb-2 shrink-0 rounded-md px-3 py-2 text-sm" role="status">
               {list.error}
             </p>
           )}
-          <div className="library-actions flex shrink-0 flex-wrap items-center justify-between gap-2 py-2">
-            <div className="flex items-center gap-2">
+          <div className="library-actions remote-tools flex shrink-0 flex-wrap items-center justify-between gap-2 py-2">
+            <div className="library-play flex items-center gap-2">
               <Button
                 size="sm"
                 color="primary"
@@ -330,22 +346,24 @@ const RemoteMusicPage = () => {
                 </Button>
               )}
             </div>
-            <div className="flex items-center gap-2">
-              <Input
-                aria-label="搜索远程歌曲"
-                placeholder="搜索歌曲"
-                size="sm"
-                className="w-44"
-                isClearable
-                startContent={<RiSearchLine size={16} />}
-                value={keyword}
-                onValueChange={value => {
-                  setKeyword(value);
-                  setSelectedIds([]);
-                }}
-              />
-              <TrackSort listSort={listSort} setSort={setSort} />
-            </div>
+            {showTools && (
+              <div className="library-filters flex items-center gap-2">
+                <Input
+                  aria-label="搜索远程歌曲"
+                  placeholder="搜索歌曲"
+                  size="sm"
+                  className="w-44"
+                  isClearable
+                  startContent={<RiSearchLine size={16} />}
+                  value={keyword}
+                  onValueChange={value => {
+                    setKeyword(value);
+                    setSelectedIds([]);
+                  }}
+                />
+                <TrackSort listSort={listSort} setSort={setSort} />
+              </div>
+            )}
           </div>
           <RemoteTracksHeader
             selecting={selecting}

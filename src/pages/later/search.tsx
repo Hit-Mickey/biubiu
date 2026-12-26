@@ -22,10 +22,12 @@ const Search = ({ onSearch, onDateRangeChange }: Props) => {
   );
 
   return (
-    <div className="flex w-full items-center justify-between py-2">
+    <div className="library-search flex w-full items-center justify-between py-2">
       <DateRangePicker onDateRangeChange={onDateRangeChange} />
 
       <Input
+        aria-label="搜索稍后再看"
+        enterKeyHint="search"
         placeholder="搜索标题/UP主名称"
         startContent={<RiSearchLine size={16} />}
         value={keyword}

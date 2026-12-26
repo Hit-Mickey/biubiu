@@ -52,7 +52,7 @@ const MusicFavButton = () => {
   };
 
   return (
-    <IconButton onPress={handleOpen}>
+    <IconButton aria-label="收藏歌曲" onPress={handleOpen}>
       {isFav ? <RiStarFill size={18} className="text-primary" /> : <RiStarLine size={18} />}
     </IconButton>
   );

@@ -8,6 +8,7 @@ import { formatDuration } from "@/common/utils/time";
 import { trackPressProps } from "@/common/utils/track-press";
 import ContextMenu, { type ContextMenuItem } from "@/components/context-menu";
 import Image from "@/components/image";
+import AndroidTrack from "@/components/music-list-item/android-track";
 import OperationMenu from "@/components/music-list-item/operation";
 import { useTrackMenu } from "@/components/music-list-item/use-track-menu";
 import { isSame, usePlayList } from "@/store/play-list";
@@ -76,6 +77,24 @@ const HistoryListItem = ({
     const d = formatDuration(dur > 0 ? dur : 0);
     return `${p} / ${d}`;
   };
+
+  if (android) {
+    return (
+      <ContextMenu items={menu.items} onAction={menu.onAction}>
+        <AndroidTrack
+          title={title}
+          cover={cover}
+          artist={[upName, viewAt].filter(Boolean).join(" · ")}
+          duration={formatProgress(progress, duration)}
+          compact={isCompact}
+          current={isPlay}
+          onPlay={onPress}
+        >
+          <OperationMenu items={menu.items} onAction={menu.onAction} />
+        </AndroidTrack>
+      </ContextMenu>
+    );
+  }
 
   return (
     <ContextMenu items={menu.items} onAction={menu.onAction}>

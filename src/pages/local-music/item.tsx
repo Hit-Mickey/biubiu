@@ -9,6 +9,7 @@ import { detectPlatform } from "@/bridge/env";
 import { formatDuration, formatMillisecond } from "@/common/utils/time";
 import { trackPressProps } from "@/common/utils/track-press";
 import ContextMenu from "@/components/context-menu";
+import AndroidTrack from "@/components/music-list-item/android-track";
 
 import OperationMenu, { type LocalOperationItem } from "./operation";
 
@@ -50,6 +51,23 @@ const LocalMusicItemRow = ({
     if (key === "open") onOpen();
     if (key === "delete") onDelete();
   };
+
+  if (android) {
+    return (
+      <ContextMenu items={items} onAction={onAction} disabled={isOpOpen}>
+        <AndroidTrack
+          title={data.title}
+          artist={data.artist || data.album || "本地音乐"}
+          badge={data.format}
+          duration={data.duration}
+          current={isPlaying}
+          onPlay={onPlay}
+        >
+          <OperationMenu items={items} onOpenChange={setIsOpOpen} onAction={onAction} />
+        </AndroidTrack>
+      </ContextMenu>
+    );
+  }
 
   return (
     <ContextMenu items={items} onAction={onAction} contentClassName="w-[160px]" disabled={isOpOpen}>

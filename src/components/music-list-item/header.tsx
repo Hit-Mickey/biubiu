@@ -1,5 +1,6 @@
 import clx from "classnames";
 
+import { detectPlatform } from "@/bridge/env";
 import { useSettings } from "@/store/settings";
 
 import { getMusicListItemGrid } from "./styles";
@@ -12,6 +13,7 @@ interface Props {
 
 const MusicListHeader = ({ className, hidePubTime, timeTitle }: Props) => {
   const displayMode = useSettings(state => state.displayMode);
+  if (detectPlatform() === "android") return null;
   const isCompact = displayMode === "compact";
 
   const gridCols = getMusicListItemGrid(isCompact, hidePubTime);

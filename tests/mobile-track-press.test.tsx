@@ -10,6 +10,7 @@ import { trackPressProps } from "@/common/utils/track-press";
 import FeedItem from "@/pages/dynamic-feed/item";
 import ProfileFeedItem from "@/pages/user-profile/dynamic-list/item";
 import { usePlayList } from "@/store/play-list";
+import { useSettings } from "@/store/settings";
 
 let root: Root;
 let host: HTMLDivElement;
@@ -22,7 +23,9 @@ const row = (n: number) => host.children[n];
 beforeEach(async () => {
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
   vi.stubGlobal("__BIUBIU_RUNTIME__", { platform: "android" });
+  vi.stubGlobal("electron", { setStore: vi.fn() });
   vi.useFakeTimers();
+  useSettings.setState({ doubleTapToPlay: true });
   host = document.createElement("div");
   root = createRoot(host);
   await act(async () =>
@@ -42,10 +45,21 @@ beforeEach(async () => {
 afterEach(async () => {
   await act(async () => root.unmount());
   vi.runOnlyPendingTimers();
+  useSettings.setState({ doubleTapToPlay: false });
   vi.useRealTimers();
   vi.unstubAllGlobals();
 });
 describe("安卓歌曲行触控", () => {
+  it("plays on the first tap by default and ignores a second tap or menu press", () => {
+    useSettings.setState({ doubleTapToPlay: false });
+    tap(row(0).children[0]);
+    expect(play.mock.calls).toEqual([[0]]);
+    tap(row(0).children[1]);
+    tap(row(0).children[2]);
+    tap(row(1));
+    expect(play.mock.calls).toEqual([[0], [1]]);
+    expect(menu).toHaveBeenCalledTimes(1);
+  });
   it("waits for two taps on the same song and plays once across title and author", () => {
     tap(row(0).children[0]);
     expect(play).not.toHaveBeenCalled();

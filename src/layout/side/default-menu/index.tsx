@@ -38,7 +38,7 @@ const DefaultMenus = ({ isCollapsed, onOpenAddFavorite }: Props) => {
     return filtered;
   }, [android, user?.isLogin, hiddenMenuKeys, isCollapsed, onOpenAddFavorite]);
 
-  return <MenuGroup items={items} collapsed={isCollapsed} />;
+  return <MenuGroup className="navigation-links" items={items} collapsed={isCollapsed} />;
 };
 
 export default DefaultMenus;

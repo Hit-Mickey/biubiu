@@ -95,10 +95,10 @@ const DownloadList = () => {
   return (
     <ScrollContainer enableBackToTop className="h-full w-full px-4">
       <div className="mb-2 flex items-center justify-between">
-        <h1 className="flex items-center space-x-1">下载记录</h1>
+        <h1 className="page-heading flex items-center space-x-1">下载记录</h1>
         <div className="flex items-center space-x-1">
           <Button variant="flat" onPress={openDownloadDir} startContent={<RiFolderLine size={18} />}>
-            {downloadPath}
+            <span className="truncate">{downloadPath}</span>
           </Button>
         </div>
       </div>

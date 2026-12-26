@@ -173,12 +173,13 @@ const UserCard = ({ onDropdownOpenChange }: UserCardProps) => {
       >
         <DropdownTrigger>
           <Avatar
+            aria-label="账户与设置"
             isBordered
             showFallback
             size="sm"
             as="button"
             type="button"
-            className="mr-4 cursor-pointer transition-transform hover:scale-105"
+            className="navbar-avatar mr-4 cursor-pointer transition-transform hover:scale-105"
             src={user?.face}
           />
         </DropdownTrigger>

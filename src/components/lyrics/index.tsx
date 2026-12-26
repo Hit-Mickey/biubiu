@@ -30,6 +30,7 @@ interface Props {
   lyrics: TrackLyrics;
   color?: string;
   centered?: boolean;
+  mobile?: boolean;
   showControls?: boolean;
   deferRendering?: boolean;
   extraControls?: ReactNode;
@@ -47,7 +48,16 @@ function LyricRow({ active, children, className, ...props }: ComponentProps<"div
 }
 
 /** FullScreenPlayer keys this component by song and unmounts it when lyrics are hidden. */
-export default function Lyrics({ item, lyrics, color, centered, showControls, deferRendering, extraControls }: Props) {
+export default function Lyrics({
+  item,
+  lyrics,
+  color,
+  centered,
+  mobile,
+  showControls,
+  deferRendering,
+  extraControls,
+}: Props) {
   const { hasCache, getSheet, offset, fontSize, isLoading } = lyrics;
   const [searchOpen, setSearchOpen] = useState(false);
   const wrapperRef = useRef<HTMLDivElement>(null);
@@ -147,7 +157,10 @@ export default function Lyrics({ item, lyrics, color, centered, showControls, de
                       centered ? "text-center" : "text-left",
                       active ? "font-extrabold opacity-100" : "font-normal opacity-60",
                     )}
-                    style={{ fontSize: active ? fontSize * 1.5 : fontSize, transform: "none" }}
+                    style={{
+                      fontSize: mobile ? fontSize * (active ? 0.9 : 0.75) : active ? fontSize * 1.5 : fontSize,
+                      transform: "none",
+                    }}
                   >
                     <LyricRow
                       active={active}

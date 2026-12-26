@@ -81,6 +81,7 @@ const MenuItem: React.FC<MenuItemProps> = ({
         <Button
           as={href ? HeroLink : "button"}
           href={href}
+          aria-current={isActive ? "page" : undefined}
           aria-label={title}
           fullWidth
           variant={isActive ? "flat" : "light"}
@@ -103,6 +104,7 @@ const MenuItem: React.FC<MenuItemProps> = ({
     <Button
       as={href ? HeroLink : "button"}
       href={href}
+      aria-current={isActive ? "page" : undefined}
       fullWidth
       disableRipple
       variant={isActive ? "flat" : "light"}

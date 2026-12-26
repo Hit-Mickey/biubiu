@@ -5,9 +5,10 @@ import { RiMoreFill, RiMusic2Line, RiPlayFill } from "@remixicon/react";
 import clx from "classnames";
 
 import { detectPlatform } from "@/bridge/env";
-import { formatNumber } from "@/common/utils/number";
 import { trackPressProps } from "@/common/utils/track-press";
 import Image from "@/components/image";
+import AndroidTrack from "@/components/music-list-item/android-track";
+import OperationMenu from "@/components/music-list-item/operation";
 import { useTrackMenu } from "@/components/music-list-item/use-track-menu";
 import { isBilibiliSource, type PlayData } from "@/store/play-list";
 
@@ -32,6 +33,22 @@ const ListItem = ({ data, isLogin, isPlaying, onAction, onClose, onPress }: Prop
     onClose,
   );
   const [isOpen, setIsOpen] = useState(false);
+
+  if (android) {
+    return (
+      <AndroidTrack
+        title={data.pageTitle || data.title}
+        cover={data.pageCover || data.cover}
+        artist={data.ownerName || (data.source === "local" ? "本地音乐" : data.source === "webdav" ? "WebDAV" : "B 站")}
+        views={data.playCount}
+        duration={data.duration}
+        current={isPlaying}
+        onPlay={onPress}
+      >
+        <OperationMenu items={menu.items} onAction={menu.onAction} />
+      </AndroidTrack>
+    );
+  }
 
   return (
     <Button
@@ -79,11 +96,6 @@ const ListItem = ({ data, isLogin, isPlaying, onAction, onClose, onPress }: Prop
             {data.source === "local" ? "本地音乐" : data.ownerName || (data.source === "webdav" ? "WebDAV" : "未知")}
           </span>
         </div>
-        {android && isBilibili && (
-          <span className="text-default-500 shrink-0 px-1 text-xs tabular-nums" aria-label="播放量">
-            {formatNumber(data.playCount) ?? "—"} 播放
-          </span>
-        )}
         <Dropdown
           disableAnimation
           isOpen={isOpen}

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, type ReactNode } from "react";
+import { useCallback, useMemo, type ReactNode } from "react";
 
 import {
   DndContext,
@@ -60,8 +60,6 @@ const Collection = ({ isCollapsed, onOpenAddFavorite, onOpenEditFavorite }: Prop
   const user = useUser(state => state.user);
   const createdFavorites = useFavoritesStore(state => state.createdFavorites);
   const collectedFavorites = useFavoritesStore(state => state.collectedFavorites);
-  const updateCreatedFavorites = useFavoritesStore(state => state.updateCreatedFavorites);
-  const updateCollectedFavorites = useFavoritesStore(state => state.updateCollectedFavorites);
   const rmCreatedFavorite = useFavoritesStore(state => state.rmCreatedFavorite);
   const rmCollectedFavorite = useFavoritesStore(state => state.rmCollectedFavorite);
   const reorderCreatedFavorites = useFavoritesStore(state => state.reorderCreatedFavorites);
@@ -136,15 +134,6 @@ const Collection = ({ isCollapsed, onOpenAddFavorite, onOpenEditFavorite }: Prop
   });
   const keyboardSensor = useSensor(KeyboardSensor, { coordinateGetter: sortableKeyboardCoordinates });
   const sensors = useSensors(pointerSensor, android ? touchSensor : null, keyboardSensor);
-
-  useEffect(() => {
-    if (!user?.mid) {
-      return;
-    }
-
-    updateCreatedFavorites(user.mid);
-    updateCollectedFavorites(user.mid);
-  }, [updateCreatedFavorites, updateCollectedFavorites, user?.mid]);
 
   const handlePlayFavorite = useCallback(async (favoriteId: number, title?: string) => {
     try {

@@ -7,7 +7,7 @@
 </p>
 <p align="center">
   <a href="https://github.com/Hit-Mickey/biubiu/releases">
-    <img src="https://img.shields.io/badge/version-v2.1.0-blueviolet" alt="v2.1.0" />
+    <img src="https://img.shields.io/badge/version-v2.1.1-blueviolet" alt="v2.1.1" />
   </a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-PolyForm%20Noncommercial%201.0.0-orange.svg" alt="License" /></a>
 </p>
@@ -52,7 +52,12 @@
 
 ## Android 操作
 
-安卓版与桌面端共用页面组件、主题和 libmpv 播放引擎。播放、入队、编辑歌单、搜索歌词及设置使用同一套操作逻辑。侧栏默认显示图标和文字，点 BiuBiu 名称上方的按钮可收起或展开文字，按钮始终靠左。在歌曲条目上连续轻点两下即可播放，点右侧省略号可打开 UP 主主页。B 站歌曲列表同时展示播放量和时长。底栏显示歌曲信息和播放控制，可直接选择线路、定时暂停、切换播放顺序、调整音量和倍速。点封面进入播放页查看歌词，点队列图标查看播放列表。锁屏、耳机和通知栏也能控制当前队列。
+安卓版与桌面端共用曲库、主题和 libmpv 播放引擎。手机竖屏下点左上角菜单切换曲库或打开设置，点右上角放大镜搜索关键词、BV 号或 B 站链接。
+
+- 轻点歌曲播放，点右侧省略号打开更多操作。习惯双击的用户可在「设置 → 常规设置」开启「双击播放歌曲」。
+- 在底部播放条的封面或歌名上左右滑动切歌，轻点或上滑展开播放页。点右侧队列图标查看播放列表。
+- 点大封面展开歌词，再点顶部图片图标回到封面。左右滑动大封面切歌，下滑收起播放页。播放页底部提供播放顺序、定时暂停、播放线路、音量、倍速和队列控制。
+- 锁屏、耳机和通知栏也能控制当前队列。
 
 在「本地音乐」中添加系统文件选择器授权的音乐目录。「远程列表」可直接使用 WebDAV，连接密码通过 Android Keystore 加密。Android 10 及以上的默认下载目录为 `Download/BiuBiu`，也可在设置中选择其他目录。
 
@@ -139,7 +144,7 @@ APK 位于 `src-tauri/gen/android/app/build/outputs/apk/universal/debug/app-univ
 ## 发布新版本
 
 1. 将 `package.json`、`src-tauri/Cargo.toml` 和 `src-tauri/tauri.conf.json` 的版本改为相同的 SemVer 值，运行一次 Cargo 更新 `src-tauri/Cargo.lock`，并提交版本改动。
-2. 在目标提交上打标签并推送。例如，软件版本 `2.1.0` 对应标签 `v2.1.0`。
+2. 在目标提交上打标签并推送。例如，软件版本 `2.1.1` 对应标签 `v2.1.1`。
 3. GitHub Actions 的 **Release** 工作流会为 Windows、macOS 和 Linux 各构建 x64、ARM64 两种架构，并构建同时支持 ARM64 和 x86_64 的 Android APK。14 个桌面附件和 1 个正式签名 APK 全部通过校验后，工作流才会公开 GitHub Release。正式版和预发布版分别标记。
 4. 网页补发可在 **Actions → Release → Run workflow** 填入已有标签。手工选择分支且标签留空，只会生成该分支的测试构建，可在运行页面下载 Artifacts。已经公开的同名 Release 会保留。
 

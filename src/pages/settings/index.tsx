@@ -36,6 +36,7 @@ const useSystemSettingsForm = () => {
     proxySettings,
     reportPlayHistory,
     mixWithOtherApps,
+    doubleTapToPlay,
   } = useSettings(
     useShallow(s => ({
       fontFamily: s.fontFamily,
@@ -56,6 +57,7 @@ const useSystemSettingsForm = () => {
       proxySettings: s.proxySettings,
       reportPlayHistory: s.reportPlayHistory,
       mixWithOtherApps: s.mixWithOtherApps,
+      doubleTapToPlay: s.doubleTapToPlay,
     })),
   );
   const updateSettings = useSettings(s => s.update);
@@ -92,6 +94,7 @@ const useSystemSettingsForm = () => {
       },
       reportPlayHistory,
       mixWithOtherApps,
+      doubleTapToPlay,
     },
   });
 
@@ -151,7 +154,7 @@ const SettingsPage = () => {
     <ScrollContainer enableBackToTop className="h-full w-full">
       <div className="settings-page m-auto mb-6 max-w-[900px] px-8 py-4">
         <div className="min-w-0 space-y-6">
-          <h1>设置</h1>
+          <h1 className="page-heading">设置</h1>
           <Tabs
             aria-label="设置选项"
             classNames={{

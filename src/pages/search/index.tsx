@@ -25,7 +25,7 @@ const Search = () => {
   if (target) {
     return (
       <ScrollContainer className="h-full w-full">
-        <h1 className="px-4 pb-4">歌曲搜索结果</h1>
+        <h1 className="page-heading px-4 pb-4">歌曲搜索结果</h1>
         <DirectTrack key={keyword} target={target} />
       </ScrollContainer>
     );
@@ -33,7 +33,7 @@ const Search = () => {
 
   return (
     <ScrollContainer enableBackToTop ref={scrollerRef} className="h-full w-full">
-      <div className="px-4">
+      <div className="search-heading px-4">
         <h1>搜索【{keyword}】的结果</h1>
         <div className="flex items-center justify-between py-4">
           <Tabs
