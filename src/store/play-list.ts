@@ -82,6 +82,7 @@ export interface PlayData {
 interface State {
   // 播放/暂停
   isPlaying: boolean;
+  isWebDavLoading: boolean;
   // 静音
   isMuted: boolean;
   // 音量 0-1
@@ -102,7 +103,7 @@ interface State {
   shouldKeepPagesOrderInRandomPlayMode: boolean;
 }
 
-type PersistedPlayList = Omit<State, "isPlaying">;
+type PersistedPlayList = Omit<State, "isPlaying" | "isWebDavLoading">;
 
 function createPlayListStorage() {
   const storage = createJSONStorage<PersistedPlayList>(() => localStorage);
@@ -337,6 +338,15 @@ export function syncWebDavQueue(lists: WebDavList[], failedSrc?: string) {
   return current;
 }
 
+// Share a single shuffle draw with the native preloader. Never copy or shuffle the queue.
+let shuffle: { playId: string; length: number; offset: number } | undefined;
+function shuffleOffset(playId: string, length: number) {
+  if (shuffle?.playId !== playId || shuffle.length !== length) {
+    shuffle = { playId, length, offset: 1 + Math.floor(Math.random() * (length - 1)) };
+  }
+  return shuffle.offset;
+}
+
 function scheduleNativeQueueSync() {
   if (!isTauriRuntime()) return;
   if (nativeQueueSyncTimer !== undefined) {
@@ -367,6 +377,10 @@ function scheduleNativeQueueSync() {
       })),
       playId: s.playId,
       nextId: s.nextId,
+      randomOffset:
+        s.playMode === PlayMode.Random && s.playId && !s.nextId && s.list.length > 1
+          ? shuffleOffset(s.playId, s.list.length)
+          : undefined,
       playMode: s.playMode,
       shouldKeepPagesOrderInRandomPlayMode: s.shouldKeepPagesOrderInRandomPlayMode,
     });
@@ -395,7 +409,10 @@ let playAttempt = 0;
 const playAudioSafely = async (allowRepair = true): Promise<void> => {
   if (pausedForSleep) return;
   const src = audio.src;
+  const loading = src.startsWith("biu-webdav://audio/");
+  if (loading && allowRepair && usePlayList.getState().isWebDavLoading) return;
   const attempt = ++playAttempt;
+  if (loading) usePlayList.setState({ isWebDavLoading: true });
   try {
     await audio.play();
   } catch (error) {
@@ -444,6 +461,8 @@ const playAudioSafely = async (allowRepair = true): Promise<void> => {
       return;
     }
     handlePlayError(error);
+  } finally {
+    if (loading && attempt === playAttempt) usePlayList.setState({ isWebDavLoading: false });
   }
 };
 
@@ -575,6 +594,7 @@ export const usePlayList = create<State & Action>()(
 
       return {
         isPlaying: false,
+        isWebDavLoading: false,
         isMuted: false,
         volume: 0.5,
         playMode: PlayMode.Loop,
@@ -764,7 +784,7 @@ export const usePlayList = create<State & Action>()(
             };
 
             audio.onplay = () => {
-              set({ isPlaying: true });
+              set({ isPlaying: true, isWebDavLoading: false });
               updatePlaybackState();
               updatePositionState();
               const playItem = get().getPlayItem?.();
@@ -1073,7 +1093,7 @@ export const usePlayList = create<State & Action>()(
               }
 
               // Uniform among the other tracks without allocating a shuffled copy of a large queue.
-              const offset = 1 + Math.floor(Math.random() * (list.length - 1));
+              const offset = shuffleOffset(playId, list.length);
               set({ playId: list[(currentIndex + offset) % list.length].id });
               break;
             }
@@ -1430,6 +1450,7 @@ function resetAudioAndPlay(url: string) {
 
 // 切换歌曲时，更新当前播放的歌曲信息
 usePlayList.subscribe(async (state, prevState) => {
+  if (state.playId !== prevState.playId || state.playMode !== prevState.playMode) shuffle = undefined;
   if (
     state.list !== prevState.list ||
     state.playId !== prevState.playId ||
@@ -1441,6 +1462,10 @@ usePlayList.subscribe(async (state, prevState) => {
   }
 
   if (state.playId !== prevState.playId) {
+    if (state.isWebDavLoading) {
+      playAttempt++;
+      usePlayList.setState({ isWebDavLoading: false });
+    }
     if (suppressNativeTrackSwitch) return;
     if (!state.playId) {
       const prevPlayItem = prevState.list.find(item => item.id === prevState.playId);

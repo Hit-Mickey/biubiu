@@ -571,6 +571,31 @@ describe("play-list store", () => {
     }
   });
 
+  test("keeps a single WebDAV load in flight and drops stale loading state when skipping", async () => {
+    const player = usePlayList.getState();
+    await player.init();
+    const song = { id: "first", title: "Song", source: "webdav", type: "audio", webDavListId: "list" } as const;
+    let finish!: () => void;
+    const stalled = new Promise<void>(resolve => {
+      finish = resolve;
+    });
+    const play = vi.spyOn(player.getAudio(), "play").mockReturnValueOnce(stalled);
+    try {
+      await player.play(song);
+      expect(usePlayList.getState().isWebDavLoading).toBe(true);
+      await player.togglePlay();
+      expect(play).toHaveBeenCalledOnce();
+      await player.play({ ...song, title: "Second", id: "second" });
+      finish();
+      await vi.waitFor(() => expect(usePlayList.getState().isWebDavLoading).toBe(false));
+      expect(player.getAudio().src).toBe("biu-webdav://audio/list/second");
+      expect(play).toHaveBeenCalledTimes(2);
+    } finally {
+      finish();
+      play.mockRestore();
+    }
+  });
+
   test("retries a missing WebDAV ID only once at the same position when the index changes after startup", async () => {
     const { addToast } = await import("@heroui/react");
     const player = usePlayList.getState();

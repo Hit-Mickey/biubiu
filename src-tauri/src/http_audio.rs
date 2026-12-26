@@ -1,16 +1,23 @@
 use std::io::{self, Read, Seek, SeekFrom};
 use std::time::Duration;
 
-use reqwest::blocking::{Client, Response};
+use reqwest::blocking::Client;
 use reqwest::header::{HeaderMap, ACCEPT_ENCODING, CONTENT_RANGE, RANGE};
 use reqwest::StatusCode;
 
-/// Keeps the current HTTP response open across reads from libmpv.
+pub(crate) struct AudioResponse {
+    pub status: StatusCode,
+    pub length: Option<u64>,
+    pub range: Option<String>,
+    pub body: Box<dyn Read + Send>,
+}
+
+// WebDAV and ordinary HTTP share the same seek, validation and reconnect logic.
+// A transport takes an optional Range start and returns a streaming response.
 pub struct HttpAudio {
-    client: Client,
-    url: String,
-    headers: HeaderMap,
-    response: Option<Response>,
+    fetch: Box<dyn Fn(Option<u64>) -> io::Result<AudioResponse> + Send>,
+    response: Option<Box<dyn Read + Send>>,
+    response_end: Option<u64>,
     position: u64,
     stream_position: u64,
     length: Option<u64>,
@@ -32,12 +39,40 @@ impl HttpAudio {
         headers: HeaderMap,
         length: Option<u64>,
     ) -> io::Result<Self> {
+        Self::from_source(length, 0, move |start| {
+            let mut request = client
+                .get(&url)
+                .headers(headers.clone())
+                .header(ACCEPT_ENCODING, "identity");
+            if let Some(start) = start {
+                request = request.header(RANGE, format!("bytes={start}-"));
+            }
+            let response = request
+                .send()
+                .map_err(|e| io::Error::other(e.without_url()))?;
+            Ok(AudioResponse {
+                status: response.status(),
+                length: response.content_length(),
+                range: response
+                    .headers()
+                    .get(CONTENT_RANGE)
+                    .and_then(|v| v.to_str().ok())
+                    .map(str::to_owned),
+                body: Box::new(response),
+            })
+        })
+    }
+
+    pub(crate) fn from_source(
+        length: Option<u64>,
+        position: u64,
+        fetch: impl Fn(Option<u64>) -> io::Result<AudioResponse> + Send + 'static,
+    ) -> io::Result<Self> {
         let mut reader = Self {
-            client,
-            url,
-            headers,
+            fetch: Box::new(fetch),
+            response_end: None,
             response: None,
-            position: 0,
+            position,
             stream_position: 0,
             length: length.filter(|n| *n > 0),
             use_range: true,
@@ -46,18 +81,25 @@ impl HttpAudio {
         Ok(reader)
     }
 
+    pub(crate) fn close_response(&mut self) {
+        self.response = None;
+    }
+
     // Interruptions and expired idle sockets must resume at the first unread byte.
     // Never surface a truncated network response to the decoder as a normal EOF.
     fn retry<T>(&mut self, mut action: impl FnMut(&mut Self) -> io::Result<T>) -> io::Result<T> {
         for attempt in 0..=2 {
             match action(self) {
                 Ok(value) => return Ok(value),
+                // A prefetch handed its live response to the player mid-read.
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => return Err(e),
                 Err(err) => {
                     self.response.take();
                     if attempt == 2
                         || matches!(
                             err.kind(),
                             io::ErrorKind::InvalidData
+                                | io::ErrorKind::ConnectionAborted
                                 | io::ErrorKind::PermissionDenied
                                 | io::ErrorKind::NotFound
                         )
@@ -78,20 +120,10 @@ impl HttpAudio {
     fn connect(&mut self) -> io::Result<()> {
         self.response.take();
         let mut response = loop {
-            let mut request = self
-                .client
-                .get(&self.url)
-                .headers(self.headers.clone())
-                .header(ACCEPT_ENCODING, "identity");
-            if self.use_range {
-                request = request.header(RANGE, format!("bytes={}-", self.position));
-            }
-            let response = request
-                .send()
-                .map_err(|e| io::Error::other(e.without_url()))?;
+            let response = (self.fetch)(self.use_range.then_some(self.position))?;
             if self.use_range
                 && matches!(
-                    response.status(),
+                    response.status,
                     StatusCode::RANGE_NOT_SATISFIABLE | StatusCode::BAD_REQUEST
                 )
             {
@@ -100,7 +132,7 @@ impl HttpAudio {
             }
             break response;
         };
-        match response.status() {
+        match response.status {
             StatusCode::OK | StatusCode::PARTIAL_CONTENT => {}
             StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => {
                 return Err(io::ErrorKind::PermissionDenied.into())
@@ -108,11 +140,11 @@ impl HttpAudio {
             StatusCode::NOT_FOUND => return Err(io::ErrorKind::NotFound.into()),
             status => return Err(io::Error::other(format!("音频请求失败 ({status})"))),
         }
-        if response.status() == StatusCode::PARTIAL_CONTENT {
+        self.response_end = None;
+        if response.status == StatusCode::PARTIAL_CONTENT {
             let (range, total) = response
-                .headers()
-                .get(CONTENT_RANGE)
-                .and_then(|v| v.to_str().ok())
+                .range
+                .as_deref()
                 .and_then(|s| s.strip_prefix("bytes "))
                 .and_then(|s| s.split_once('/'))
                 .ok_or_else(|| {
@@ -127,22 +159,33 @@ impl HttpAudio {
                     "unexpected audio range",
                 ));
             }
+            self.response_end = range
+                .split_once('-')
+                .and_then(|(_, end)| end.parse::<u64>().ok())
+                .and_then(|end| end.checked_add(1));
+            if self.response_end.is_none_or(|end| end <= self.position) {
+                return Err(io::ErrorKind::InvalidData.into());
+            }
             self.length = total.parse().ok().or(self.length);
         } else {
-            if response.content_length() == Some(0) {
+            if response.length == Some(0) {
                 return Err(io::Error::other("音频响应为空"));
             }
-            self.length = response.content_length().or(self.length);
+            self.length = response.length.or(self.length);
+            self.use_range = false;
             // Some WebDAV servers ignore Range. Discard the prefix with bounded memory.
             if self.position > 0 {
-                let skipped = io::copy(&mut (&mut response).take(self.position), &mut io::sink())?;
+                let skipped = io::copy(
+                    &mut (&mut response.body).take(self.position),
+                    &mut io::sink(),
+                )?;
                 if skipped != self.position {
                     return Err(io::Error::other("音频数据提前中断"));
                 }
             }
         }
         self.stream_position = self.position;
-        self.response = Some(response);
+        self.response = Some(response.body);
         Ok(())
     }
 }
@@ -153,6 +196,20 @@ impl Read for HttpAudio {
             return Ok(0);
         }
         let n = self.retry(|s| {
+            if s.response_end.is_some_and(|end| s.stream_position >= end) {
+                s.response = None;
+            }
+            if s.position > s.stream_position
+                && (!s.use_range || s.position - s.stream_position <= 64 * 1024)
+                && s.response_end.is_none_or(|end| s.position < end)
+            {
+                if let Some(response) = s.response.as_mut() {
+                    let gap = s.position - s.stream_position;
+                    if io::copy(&mut response.take(gap), &mut io::sink())? == gap {
+                        s.stream_position = s.position;
+                    }
+                }
+            }
             if s.position != s.stream_position || s.response.is_none() {
                 s.connect()?;
             }

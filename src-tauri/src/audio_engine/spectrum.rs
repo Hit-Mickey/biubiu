@@ -15,7 +15,12 @@ pub(super) struct Spectrum {
 }
 
 impl Spectrum {
-    pub(super) fn update(&mut self, engine: &Arc<AudioEngineHandle>, src: &str) {
+    pub(super) fn update(
+        &mut self,
+        engine: &Arc<AudioEngineHandle>,
+        src: &str,
+        feed: Option<&super::Feed>,
+    ) {
         let core = &engine.core;
         let visible = core.fft_enabled.load(Ordering::Relaxed);
         #[cfg(target_os = "android")]
@@ -32,10 +37,11 @@ impl Spectrum {
         self.running = Some((timeline, tx));
         let engine = engine.clone();
         let src = src.to_owned();
+        let feed = feed.cloned();
         let _ = std::thread::Builder::new()
             .name("biubiu-spectrum".into())
             .spawn(move || {
-                let _ = analyse(engine, timeline, src, rx);
+                let _ = analyse(engine, timeline, src, feed, rx);
             });
     }
 }
@@ -44,6 +50,7 @@ fn analyse(
     engine: Arc<AudioEngineHandle>,
     timeline: u64,
     src: String,
+    feed: Option<super::Feed>,
     stop: mpsc::Receiver<()>,
 ) -> Option<()> {
     let app = engine.app_handle.read().clone()?;
@@ -56,7 +63,12 @@ fn analyse(
     }
     cmd.args(["-nostdin", "-loglevel", "error"]);
     // Keep URLs, credentials and Android file permissions inside the app.
-    let mut pipe: Option<Box<dyn Read + Send>> = if src.starts_with("http://127.0.0.1:") {
+    let mut monitor_guard = None;
+    let mut pipe: Option<Box<dyn Read + Send>> = if let Some(feed) = feed {
+        let (monitor, guard) = feed.monitor();
+        monitor_guard = Some(guard);
+        Some(Box::new(monitor))
+    } else if src.starts_with("http://127.0.0.1:") {
         Some(Box::new(
             crate::http_audio::HttpAudio::open(
                 engine.http.media_client(true).ok()?,
@@ -100,6 +112,7 @@ fn analyse(
     }
     let mut stdout = child.stdout.take().unwrap();
     let _ = std::thread::spawn(move || {
+        let _monitor_guard = monitor_guard;
         while stop.recv_timeout(Duration::from_millis(200)) == Err(mpsc::RecvTimeoutError::Timeout)
         {
             if matches!(child.try_wait(), Ok(Some(_))) {

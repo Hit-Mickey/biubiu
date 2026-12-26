@@ -482,6 +482,89 @@ mod tests {
         server.abort();
     }
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "Requires a prepared libmpv runtime. Uses a local WebDAV fixture and null output."]
+    async fn mpv_plays_prefetched_webdav_after_restart_and_cache_clear() {
+        use crate::audio_engine::{AudioEngineHandle, PlayRequest};
+        use crate::bili_http::BiliHttpClient;
+        use crate::storage::StorageManager;
+        use crate::webdav::library::{track_version, WebDavManager};
+        use axum::{routing::get, Router};
+        use std::sync::atomic::AtomicUsize;
+        let requests = Arc::new(AtomicUsize::new(0));
+        let counter = requests.clone();
+        let router = Router::new().route(
+            "/test.wav",
+            get(move || {
+                counter.fetch_add(1, Ordering::Relaxed);
+                async {
+                    tokio::time::sleep(Duration::from_millis(120)).await;
+                    wav()
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        tokio::task::spawn_blocking(move || {
+            let root = tempfile::tempdir().unwrap();
+            let db = Arc::new(StorageManager::new(root.path().into()).unwrap());
+            let track = serde_json::json!({
+                "id": "id", "title": "silent", "filename": "test.wav", "path": "/test.wav",
+                "folder": "", "size": wav().len(), "format": "wav"
+            });
+            db.write_json("webdav", &serde_json::json!({
+                "preferences": {"cacheAudio": true},
+                "lists": [{
+                    "id": "list", "name": "test", "url": url, "username": "", "directory": "",
+                    "includeSubdirectories": false, "lazyMetadata": true,
+                    "removeRemoteFiles": false, "tracks": [track]
+                }]
+            })).unwrap();
+            let queue = serde_json::json!({
+                "list": [{"id":"id","type":"audio","title":"silent","source":"webdav","webDavListId":"list"}],
+                "playId":"id","playMode":2,"shouldKeepPagesOrderInRandomPlayMode":true
+            });
+            for (scenario, expected) in [("cold", 1), ("restart", 1), ("clear+prefetch", 2)] {
+                let http = Arc::new(BiliHttpClient::new(root.path().into(), Default::default()).unwrap());
+                let dav = Arc::new(WebDavManager::new(db.clone(), http.clone()));
+                if scenario == "clear+prefetch" {
+                    dav.clear_cache().unwrap();
+                }
+                let engine = AudioEngineHandle::new(http, dav.clone(), db.clone(), PathBuf::new());
+                if scenario != "cold" {
+                    engine.sync_queue(serde_json::from_value(queue.clone()).unwrap());
+                }
+                if scenario == "clear+prefetch" {
+                    let until = Instant::now() + Duration::from_secs(3);
+                    while requests.load(Ordering::Relaxed) < expected && Instant::now() < until {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    assert_eq!(requests.load(Ordering::Relaxed), expected);
+                    std::thread::sleep(Duration::from_millis(150));
+                }
+                let click = Instant::now();
+                let state = engine.play(PlayRequest {
+                    request: engine.reserve_play(),
+                    src: "biu-webdav://audio/list/id".into(),
+                    start_secs: 1.2,
+                    volume: 0.5,
+                    muted: true,
+                    rate: 1.0,
+                    looping: false,
+                }).unwrap();
+                eprintln!("{scenario}: mpv ready after {:?} (120 ms server delay)", click.elapsed());
+                assert!(state.is_playing && !state.is_loading);
+                assert!((state.current_time - 1.2).abs() < 0.2);
+                let (_, track, _) = dav.open_track("list", "id").unwrap();
+                assert!(dav.cached_audio_path(&track_version(&track), track.size).is_some());
+                assert_eq!(requests.load(Ordering::Relaxed), expected);
+                engine.stop();
+            }
+        }).await.unwrap();
+        server.abort();
+    }
+
     #[test]
     #[ignore = "Requires a prepared libmpv runtime. Uses isolated state and null output."]
     fn mpv_engine_resumes_loops_and_stops() {

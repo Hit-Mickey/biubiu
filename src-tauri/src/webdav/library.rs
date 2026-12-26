@@ -176,13 +176,13 @@ struct LibraryData {
 pub struct WebDavManager {
     storage: Arc<StorageManager>,
     http: Arc<BiliHttpClient>,
-    cache: WebDavCache,
+    pub(crate) cache: WebDavCache,
     data: RwLock<LibraryData>,
     session_passwords: RwLock<HashMap<String, String>>,
     syncing: Mutex<HashMap<String, broadcast::Sender<Result<(), String>>>>,
     tag_batches: Mutex<HashMap<String, u64>>,
     next_tag_batch: AtomicU64,
-    cache_jobs: Mutex<HashMap<String, tokio_util::sync::CancellationToken>>,
+    pub(crate) playback: super::playback::Playback,
     errors: Mutex<HashMap<String, String>>,
     cover_cache: Mutex<HashMap<String, (String, Vec<u8>)>>,
     app_handle: RwLock<Option<AppHandle>>,
@@ -244,7 +244,7 @@ impl WebDavManager {
             syncing: Mutex::new(HashMap::new()),
             tag_batches: Mutex::new(HashMap::new()),
             next_tag_batch: AtomicU64::new(0),
-            cache_jobs: Mutex::new(HashMap::new()),
+            playback: Default::default(),
             errors: Mutex::new(HashMap::new()),
             cover_cache: Mutex::new(HashMap::new()),
             app_handle: RwLock::new(None),
@@ -366,14 +366,15 @@ impl WebDavManager {
     }
 
     pub fn set_preferences(&self, preferences: WebDavPreferences) {
+        if !preferences.cache_audio {
+            self.cache.invalidate_writers();
+        }
         self.data.write().preferences = preferences;
         self.persist(Vec::new());
     }
 
     pub fn clear_cache(&self) -> Result<(), String> {
-        for job in self.cache_jobs.lock().values() {
-            job.cancel();
-        }
+        self.playback.discard();
         self.cover_cache.lock().clear();
         self.cache.clear()
     }
@@ -476,6 +477,7 @@ impl WebDavManager {
                 });
             }
         }
+        self.playback.discard();
         self.persist(Vec::new());
         self.tag_batches.lock().remove(&id);
 
@@ -736,6 +738,7 @@ impl WebDavManager {
     }
 
     pub fn delete_list(&self, id: &str) -> Result<(), String> {
+        self.playback.discard();
         let removed: Vec<String> = {
             let mut data = self.data.write();
             let Some(pos) = data.lists.iter().position(|l| l.id == id) else {
@@ -810,20 +813,14 @@ impl WebDavManager {
         list_id: &str,
         track_id: &str,
     ) -> Result<WebDavTrackPublic, String> {
-        let list = self.get_list_clone(list_id)?;
-        let mut track = list
-            .tracks
-            .iter()
-            .find(|t| t.id == track_id)
-            .cloned()
-            .ok_or_else(|| "未找到 WebDAV 歌曲".to_string())?;
+        let (url, username, mut track, _) = self.track_details(list_id, track_id)?;
 
         let ver = track_version(&track);
         let already_parsed =
             track.tags_version.as_deref() == Some(ver.as_str()) || track.metadata_parsed;
         if !already_parsed {
-            let password = self.resolve_password(&list.url, &list.username);
-            let client = self.build_client(&list.url, &list.username, &password)?;
+            let password = self.resolve_password(&url, &username);
+            let client = self.build_client(&url, &username, &password)?;
             if let Ok(parsed) = read_remote_audio_tags(&client, &track).await {
                 if let Some(cover) = &parsed.cover {
                     self.remember_cover(&ver, cover);
@@ -849,20 +846,14 @@ impl WebDavManager {
         list_id: &str,
         track_id: &str,
     ) -> Result<Option<(String, Vec<u8>)>, String> {
-        let list = self.get_list_clone(list_id)?;
-        let track = list
-            .tracks
-            .iter()
-            .find(|t| t.id == track_id)
-            .cloned()
-            .ok_or_else(|| "未找到 WebDAV 歌曲".to_string())?;
+        let (url, username, track, _) = self.track_details(list_id, track_id)?;
         let ver = track_version(&track);
         if let Some(cached) = self.cover_cache.lock().get(&ver).cloned() {
             return Ok(Some(cached));
         }
 
-        let password = self.resolve_password(&list.url, &list.username);
-        let client = self.build_client(&list.url, &list.username, &password)?;
+        let password = self.resolve_password(&url, &username);
+        let client = self.build_client(&url, &username, &password)?;
         if let Some(ref cover_path) = track.cover_path {
             if let Ok(Some(img)) = read_cover_file(&client, cover_path).await {
                 self.remember_cover(&ver, &img);
@@ -883,15 +874,7 @@ impl WebDavManager {
         list_id: &str,
         track_id: &str,
     ) -> Result<Option<String>, String> {
-        let list = self.get_list_clone(list_id)?;
-        let track = list
-            .tracks
-            .iter()
-            .find(|t| t.id == track_id)
-            .cloned()
-            .ok_or_else(|| "未找到 WebDAV 歌曲".to_string())?;
-        let password = self.resolve_password(&list.url, &list.username);
-        let client = self.build_client(&list.url, &list.username, &password)?;
+        let (client, track, _) = self.open_track(list_id, track_id)?;
         if let Some(ref lrc_path) = track.lyric_path {
             if let Ok(Some(text)) = read_lyric_file(&client, lrc_path).await {
                 return Ok(Some(text));
@@ -908,65 +891,60 @@ impl WebDavManager {
         list_id: &str,
         track_id: &str,
     ) -> Result<(WebDavClient, StoredTrack, bool), String> {
-        let (url, username, track, cache_audio) = {
-            let data = self.data.read();
-            let list = data
-                .lists
-                .iter()
-                .find(|l| l.id == list_id)
-                .ok_or("未找到对应的 WebDAV 列表")?;
-            let track = list
-                .tracks
-                .iter()
-                .find(|t| t.id == track_id)
-                .filter(|_| !list.hidden_ids.iter().any(|id| id == track_id))
-                .ok_or("未找到 WebDAV 歌曲")?;
-            (
-                list.url.clone(),
-                list.username.clone(),
-                track.clone(),
-                data.preferences.cache_audio,
-            )
-        };
+        let (url, username, track, cache_audio) = self.track_details(list_id, track_id)?;
         let password = self.resolve_password(&url, &username);
         let client = self.build_client(&url, &username, &password)?;
         Ok((client, track, cache_audio))
+    }
+
+    // Clone only the selected track. A list can contain thousands of tracks,
+    // and its read lock must not span network requests or metadata parsing.
+    fn track_details(
+        &self,
+        list_id: &str,
+        track_id: &str,
+    ) -> Result<(String, String, StoredTrack, bool), String> {
+        let data = self.data.read();
+        let list = data
+            .lists
+            .iter()
+            .find(|l| l.id == list_id)
+            .ok_or("未找到对应的 WebDAV 列表")?;
+        let track = list
+            .tracks
+            .iter()
+            .find(|t| t.id == track_id)
+            .filter(|_| !list.hidden_ids.iter().any(|id| id == track_id))
+            .ok_or("未找到 WebDAV 歌曲")?;
+        Ok((
+            list.url.clone(),
+            list.username.clone(),
+            track.clone(),
+            data.preferences.cache_audio,
+        ))
     }
 
     pub fn cached_audio_path(&self, version: &str, size: Option<u64>) -> Option<PathBuf> {
         self.cache.complete_audio(version, size)
     }
 
-    pub fn cache_audio(
-        self: &Arc<Self>,
-        client: WebDavClient,
-        track: StoredTrack,
-        version: String,
-    ) {
-        let cancel = tokio_util::sync::CancellationToken::new();
-        {
-            let mut jobs = self.cache_jobs.lock();
-            if jobs.contains_key(&version) || self.cached_audio_path(&version, track.size).is_some()
-            {
-                return;
-            }
-            jobs.insert(version.clone(), cancel.clone());
+    pub(crate) fn prefetch(&self, list: &str, id: &str) {
+        let Ok((client, track, cache_audio)) = self.open_track(list, id) else {
+            self.playback.discard();
+            return;
+        };
+        let version = track_version(&track);
+        if cache_audio && self.cached_audio_path(&version, track.size).is_some() {
+            self.playback.discard();
+            return;
         }
-        let manager = self.clone();
-        tauri::async_runtime::spawn(async move {
-            tokio::select! {
-                biased;
-                _ = cancel.cancelled() => {},
-                _ = async {
-                    let response = client.request(&track.path, Method::GET, None, None, true).await?;
-                    if response.status() == reqwest::StatusCode::OK {
-                        manager.cache.write_response(&version, response, track.size).await?;
-                    }
-                    Ok::<(), String>(())
-                } => {}
-            }
-            manager.cache_jobs.lock().remove(&version);
-        });
+        self.playback.prefetch(
+            format!("biu-webdav://audio/{list}/{id}"),
+            version,
+            client,
+            track.path,
+            track.size,
+        );
     }
 
     fn backup_connection(&self, id: &str) -> Result<(WebDavClient, String), String> {

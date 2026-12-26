@@ -24,6 +24,7 @@ export interface MiniPlayerMessageFromMini {
 export interface MiniPlayerState {
   isSingle: boolean;
   isPlaying: boolean;
+  isLoading?: boolean;
   title?: string;
   cover?: string;
   currentTime: number;

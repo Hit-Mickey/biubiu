@@ -11,6 +11,7 @@ const MusicPlayControl = () => {
   const list = usePlayList(state => state.list);
   const togglePlay = usePlayList(state => state.togglePlay);
   const isPlaying = usePlayList(state => state.isPlaying);
+  const loading = usePlayList(state => state.isWebDavLoading);
 
   const isEmptyPlayList = list.length === 0;
   const isSingle = list.length === 1;
@@ -21,13 +22,14 @@ const MusicPlayControl = () => {
         <RiSkipBackFill size={22} />
       </IconButton>
       <IconButton
-        aria-label={isPlaying ? "暂停" : "播放"}
-        isDisabled={isEmptyPlayList}
+        aria-label={loading ? "正在加载远程歌曲" : isPlaying ? "暂停" : "播放"}
+        isDisabled={isEmptyPlayList || loading}
+        isLoading={loading}
         radius="full"
         onPress={togglePlay}
         className="text-primary size-12 min-w-12"
       >
-        {isPlaying ? <RiPauseCircleFill size={48} /> : <RiPlayCircleFill size={48} />}
+        {loading ? null : isPlaying ? <RiPauseCircleFill size={48} /> : <RiPlayCircleFill size={48} />}
       </IconButton>
       <IconButton aria-label="下一首" radius="md" onPress={next} isDisabled={isEmptyPlayList || isSingle}>
         <RiSkipForwardFill size={22} />

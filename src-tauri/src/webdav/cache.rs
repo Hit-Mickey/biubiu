@@ -1,15 +1,21 @@
+use parking_lot::Mutex;
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 const MAX_CACHE_BYTES: u64 = 512 * 1024 * 1024;
 
+#[derive(Clone)]
 pub struct WebDavCache {
     dir: PathBuf,
+    generation: Arc<Mutex<u64>>,
 }
 
 impl WebDavCache {
     pub fn new(data_dir: &Path) -> Self {
         Self {
             dir: data_dir.join("webdav-cache"),
+            generation: Default::default(),
         }
     }
 
@@ -35,48 +41,25 @@ impl WebDavCache {
         (size > 0 && expected.filter(|n| *n > 0).is_none_or(|n| n == size)).then_some(path)
     }
 
-    pub async fn write_response(
-        &self,
-        version: &str,
-        response: reqwest::Response,
-        expected: Option<u64>,
-    ) -> Result<(), String> {
-        use futures_util::StreamExt;
-        use tokio::io::AsyncWriteExt;
+    pub(super) fn start_audio(&self, version: &str, size: u64) -> Option<AudioWriter> {
+        if size == 0 || size > MAX_CACHE_BYTES {
+            return None;
+        }
+        let target = self.entry_path(version)?;
+        let generation = *self.generation.lock();
+        std::fs::create_dir_all(&self.dir).ok()?;
+        Some(AudioWriter {
+            file: tempfile::NamedTempFile::new_in(&self.dir).ok()?,
+            target,
+            cache: self.clone(),
+            generation,
+            size,
+            ranges: Vec::new(),
+        })
+    }
 
-        let target = self.entry_path(version).ok_or("invalid cache version")?;
-        let expected = expected
-            .filter(|n| *n > 0)
-            .or_else(|| response.content_length());
-        if expected.is_some_and(|len| len > MAX_CACHE_BYTES) {
-            return Ok(());
-        }
-        tokio::fs::create_dir_all(&self.dir)
-            .await
-            .map_err(|err| err.to_string())?;
-        let tmp = tempfile::NamedTempFile::new_in(&self.dir).map_err(|err| err.to_string())?;
-        let (file, path) = tmp.into_parts();
-        let mut file = tokio::fs::File::from_std(file);
-        let mut stream = response.bytes_stream();
-        let mut total = 0u64;
-        while let Some(chunk) = stream.next().await {
-            let chunk = chunk.map_err(|err| err.to_string())?;
-            total += chunk.len() as u64;
-            if total > MAX_CACHE_BYTES {
-                return Ok(());
-            }
-            file.write_all(&chunk)
-                .await
-                .map_err(|err| err.to_string())?;
-        }
-        if total == 0 || expected != Some(total) {
-            return Err("WebDAV 缓存长度不完整".into());
-        }
-        file.flush().await.map_err(|err| err.to_string())?;
-        drop(file);
-        path.persist(target).map_err(|err| err.to_string())?;
-        self.prune();
-        Ok(())
+    pub(super) fn invalidate_writers(&self) {
+        *self.generation.lock() += 1;
     }
 
     pub fn write_cached_bytes(&self, version: &str, bytes: &[u8]) -> Result<PathBuf, String> {
@@ -97,6 +80,8 @@ impl WebDavCache {
     }
 
     pub fn clear(&self) -> Result<(), String> {
+        let mut generation = self.generation.lock();
+        *generation += 1;
         if self.dir.is_dir() {
             let _ = std::fs::remove_dir_all(&self.dir);
         }
@@ -138,5 +123,61 @@ impl WebDavCache {
                 total = total.saturating_sub(size);
             }
         }
+    }
+}
+
+// A seek may leave holes. Publish the file only once every byte has actually
+// been received. Dropping a partial writer discards its temporary file.
+pub(super) struct AudioWriter {
+    file: tempfile::NamedTempFile,
+    target: PathBuf,
+    cache: WebDavCache,
+    generation: u64,
+    size: u64,
+    ranges: Vec<(u64, u64)>,
+}
+
+impl AudioWriter {
+    pub(super) fn read_at(&mut self, pos: u64, out: &mut [u8]) -> io::Result<usize> {
+        let Some(&(_, end)) = self.ranges.iter().find(|&&(a, b)| a <= pos && pos < b) else {
+            return Ok(0);
+        };
+        let n = out.len().min((end - pos) as usize);
+        self.file.seek(SeekFrom::Start(pos))?;
+        self.file.read(&mut out[..n])
+    }
+
+    pub(super) fn append(mut self, mut start: u64, bytes: &[u8]) -> Option<Self> {
+        let mut end = start.checked_add(bytes.len() as u64)?;
+        if end > self.size || *self.cache.generation.lock() != self.generation {
+            return None;
+        }
+        if self.file.stream_position().ok()? != start {
+            self.file.seek(SeekFrom::Start(start)).ok()?;
+        }
+        self.file.write_all(bytes).ok()?;
+        self.ranges.retain(|&(a, b)| {
+            if a > end || b < start {
+                return true;
+            }
+            start = a.min(start);
+            end = b.max(end);
+            false
+        });
+        if start != 0 || end != self.size {
+            // Abandon caching rather than growing an unbounded map during scrubbing.
+            if self.ranges.len() >= 64 {
+                return None;
+            }
+            self.ranges.push((start, end));
+            return Some(self);
+        }
+        self.file.flush().ok()?;
+        let generation = self.cache.generation.lock();
+        if *generation == self.generation {
+            self.file.persist(&self.target).ok()?;
+            self.cache.prune();
+        }
+        None
     }
 }

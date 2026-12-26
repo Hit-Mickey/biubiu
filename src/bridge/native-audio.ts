@@ -7,6 +7,7 @@ export interface NativeAudioStateSnapshot {
   timeline: number;
   src: string;
   isPlaying: boolean;
+  isLoading?: boolean;
   currentTime: number;
   duration: number;
   volume: number;
@@ -53,6 +54,7 @@ export interface NativeQueueSnapshot {
   list: NativeQueueTrack[];
   playId?: string;
   nextId?: string;
+  randomOffset?: number;
   playMode: number;
   shouldKeepPagesOrderInRandomPlayMode: boolean;
 }
@@ -118,7 +120,7 @@ export class NativeAudioAdapter {
   private async attachEvents() {
     const unState = await listen<NativeAudioStateSnapshot>("audio://state", event => {
       const snap = event.payload;
-      if (!snap?.src || snap.src !== this._src || snap.timeline < this._timeline) return;
+      if (!snap?.src || snap.isLoading || snap.src !== this._src || snap.timeline < this._timeline) return;
       this._timeline = snap.timeline;
       this._backendSrc = snap.src;
 

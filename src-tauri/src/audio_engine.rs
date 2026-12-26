@@ -17,6 +17,7 @@ use crate::local_music::file_url_to_path_candidates;
 use crate::mpv;
 use crate::storage::StorageManager;
 use crate::webdav::library::{track_version, WebDavManager};
+use crate::webdav::playback::{Feed, Lease};
 
 const PLAY_MODE_SEQUENCE: u8 = 1;
 const PLAY_MODE_LOOP: u8 = 2;
@@ -39,6 +40,7 @@ pub struct NativeAudioStateSnapshot {
     pub timeline: u64,
     pub src: String,
     pub is_playing: bool,
+    pub is_loading: bool,
     pub current_time: f64,
     pub duration: f64,
     pub volume: f32,
@@ -98,8 +100,56 @@ pub struct NativeQueueSnapshot {
     pub list: Vec<NativeQueueTrack>,
     pub play_id: Option<String>,
     pub next_id: Option<String>,
+    pub random_offset: Option<usize>,
     pub play_mode: u8,
     pub should_keep_pages_order_in_random_play_mode: bool,
+}
+
+impl NativeQueueSnapshot {
+    fn next_index(&mut self, cur_idx: usize) -> usize {
+        if self.play_mode == PLAY_MODE_RANDOM && self.list.len() > 1 {
+            let cur = &self.list[cur_idx];
+            let mut chosen = None;
+            if self.should_keep_pages_order_in_random_play_mode {
+                if let (Some(bvid), Some(p), Some(total)) =
+                    (cur.bvid.as_deref(), cur.page_index, cur.total_page)
+                {
+                    if p < total {
+                        chosen = self.list.iter().position(|t| {
+                            t.bvid.as_deref() == Some(bvid) && t.page_index == Some(p + 1)
+                        });
+                    }
+                }
+            }
+            chosen.unwrap_or_else(|| {
+                let seed = chrono::Utc::now().timestamp_subsec_nanos() as usize;
+                let length = self.list.len();
+                let offset = *self
+                    .random_offset
+                    .get_or_insert_with(|| 1 + (seed % (length - 1)));
+                let offset = offset.clamp(1, length - 1);
+                (cur_idx + offset) % self.list.len()
+            })
+        } else {
+            (cur_idx + 1) % self.list.len()
+        }
+    }
+
+    fn upcoming(&mut self) -> Option<&NativeQueueTrack> {
+        if self.play_mode == PLAY_MODE_SINGLE || self.list.len() < 2 {
+            return None;
+        }
+        let current = self.play_id.as_ref()?;
+        let index = self.list.iter().position(|item| &item.id == current)?;
+        if self.play_mode == PLAY_MODE_SEQUENCE && index + 1 == self.list.len() {
+            return None;
+        }
+        if let Some(id) = self.next_id.as_ref() {
+            return self.list.iter().find(|item| &item.id == id);
+        }
+        let next = self.next_index(index);
+        self.list.get(next)
+    }
 }
 
 impl Default for NativeQueueSnapshot {
@@ -108,6 +158,7 @@ impl Default for NativeQueueSnapshot {
             list: Vec::new(),
             play_id: None,
             next_id: None,
+            random_offset: None,
             play_mode: PLAY_MODE_LOOP,
             should_keep_pages_order_in_random_play_mode: true,
         }
@@ -201,6 +252,7 @@ pub struct AudioEngineHandle {
     current_src: RwLock<String>,
     metadata: RwLock<NativeTrackMetadata>,
     queue: RwLock<NativeQueueSnapshot>,
+    next_prepared: AtomicBool,
     app_handle: RwLock<Option<AppHandle>>,
     play_request: Mutex<u64>,
     #[cfg(desktop)]
@@ -250,6 +302,7 @@ impl AudioEngineHandle {
             current_src: RwLock::new(String::new()),
             metadata: RwLock::new(NativeTrackMetadata::default()),
             queue: RwLock::new(NativeQueueSnapshot::default()),
+            next_prepared: AtomicBool::new(false),
             app_handle: RwLock::new(None),
             play_request: Mutex::new(0),
             #[cfg(desktop)]
@@ -284,6 +337,7 @@ impl AudioEngineHandle {
                     if playing && last_report.elapsed() >= Duration::from_secs(1)
                     {
                         last_report = Instant::now();
+                        engine.prepare_next();
                         if let Some(track) = engine.current_track() {
                             engine.reporter.playing(
                                 &track,
@@ -402,6 +456,10 @@ impl AudioEngineHandle {
     }
 
     pub fn get_state(&self) -> NativeAudioStateSnapshot {
+        let playing = self.core.is_playing.load(Ordering::Relaxed);
+        let loading = playing
+            && !*self.core.active.lock()
+            && self.current_src.read().starts_with("biu-webdav://audio/");
         let meta = self.metadata.read().clone();
         let q = self.queue.read();
         let cur_item = q
@@ -431,7 +489,8 @@ impl AudioEngineHandle {
         NativeAudioStateSnapshot {
             timeline: self.core.timeline.load(Ordering::SeqCst),
             src: self.current_src.read().clone(),
-            is_playing: self.core.is_playing.load(Ordering::Relaxed),
+            is_playing: playing && !loading,
+            is_loading: loading,
             current_time: self.core.current_secs(),
             duration: dur,
             volume: self.core.volume(),
@@ -492,7 +551,31 @@ impl AudioEngineHandle {
             }
             *queue = snapshot;
         }
+        self.next_prepared.store(false, Ordering::Release);
+        // Queue hydration restores the song and position without opening mpv.
+        if self.current_src.read().is_empty() {
+            self.prepare_track(self.current_track());
+        }
         self.emit_state();
+    }
+
+    fn prepare_track(&self, track: Option<NativeQueueTrack>) {
+        if let Some(track) = track.filter(|t| t.source.as_deref() == Some("webdav")) {
+            if let Some(list) = track.web_dav_list_id {
+                self.webdav.prefetch(&list, &track.id);
+                return;
+            }
+        }
+        self.webdav.playback.discard();
+    }
+
+    fn prepare_next(&self) {
+        let remaining = self.core.duration_secs() - self.core.current_secs();
+        if remaining <= 0.0 || remaining > 12.0 || self.next_prepared.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let track = self.queue.write().upcoming().cloned();
+        self.prepare_track(track);
     }
 
     pub fn set_fft_enabled(&self, enabled: bool) {
@@ -582,6 +665,7 @@ impl AudioEngineHandle {
             self.core.duration_ms.store(0, Ordering::SeqCst);
             self.core.seek_target_ms.store(u64::MAX, Ordering::SeqCst);
             *self.current_src.write() = String::new();
+            self.webdav.playback.claim("");
             *active = false;
         }
         #[cfg(desktop)]
@@ -645,7 +729,7 @@ impl AudioEngineHandle {
         }
 
         self.finish_play_report();
-        let gen = {
+        let (gen, lease) = {
             let mut loaded = self.core.active.lock();
             *loaded = false;
             let gen = self.core.generation.fetch_add(1, Ordering::SeqCst) + 1;
@@ -657,9 +741,13 @@ impl AudioEngineHandle {
             self.core.duration_ms.store(0, Ordering::SeqCst);
             self.core.seek_target_ms.store(u64::MAX, Ordering::SeqCst);
             self.core.is_playing.store(true, Ordering::SeqCst);
-            gen
+            self.next_prepared.store(false, Ordering::Release);
+            (gen, self.webdav.playback.claim(&src))
         };
         drop(active);
+        if src.starts_with("biu-webdav://audio/") {
+            self.emit_state();
+        }
         let engine = self.clone();
         let (tx, rx) = std::sync::mpsc::sync_channel(1);
         let timeout = if src.starts_with("biu-webdav://") {
@@ -671,7 +759,7 @@ impl AudioEngineHandle {
             .name(format!("biubiu-mpv-{gen}"))
             .spawn(move || {
                 let mut ready = Some(tx);
-                if let Err(err) = run_player(&engine, gen, &src, start_secs, &mut ready) {
+                if let Err(err) = run_player(&engine, gen, &src, start_secs, &mut ready, lease) {
                     if let Some(tx) = ready {
                         let _ = tx.send(Err(err));
                     } else {
@@ -696,6 +784,7 @@ impl AudioEngineHandle {
                 return Err("play interrupted".into());
             }
             if result.is_err() {
+                self.webdav.playback.claim("");
                 self.core.generation.fetch_add(1, Ordering::SeqCst);
                 self.core.is_playing.store(false, Ordering::SeqCst);
                 *loaded = false;
@@ -848,6 +937,7 @@ impl AudioEngineHandle {
                     };
                     q.play_mode
                 };
+                self.next_prepared.store(false, Ordering::Release);
                 self.set_loop(next_mode == PLAY_MODE_SINGLE);
                 self.emit_state();
                 self.emit_track_changed();
@@ -937,30 +1027,10 @@ impl AudioEngineHandle {
                     .as_deref()
                     .and_then(|id| q.list.iter().position(|t| t.id == id))
                     .unwrap_or(0);
-                let next_idx = if q.play_mode == PLAY_MODE_RANDOM && q.list.len() > 1 {
-                    let cur = &q.list[cur_idx];
-                    let mut chosen = None;
-                    if q.should_keep_pages_order_in_random_play_mode {
-                        if let (Some(bvid), Some(p), Some(total)) =
-                            (cur.bvid.as_deref(), cur.page_index, cur.total_page)
-                        {
-                            if p < total {
-                                chosen = q.list.iter().position(|t| {
-                                    t.bvid.as_deref() == Some(bvid) && t.page_index == Some(p + 1)
-                                });
-                            }
-                        }
-                    }
-                    chosen.unwrap_or_else(|| {
-                        let seed = chrono::Utc::now().timestamp_subsec_nanos() as usize;
-                        let offset = 1 + (seed % (q.list.len() - 1));
-                        (cur_idx + offset) % q.list.len()
-                    })
-                } else {
-                    (cur_idx + 1) % q.list.len()
-                };
+                let next_idx = q.next_index(cur_idx);
                 q.play_id = Some(q.list[next_idx].id.clone());
             }
+            q.random_offset = None;
             q.play_id
                 .as_deref()
                 .and_then(|id| q.list.iter().find(|t| t.id == id))
@@ -983,6 +1053,7 @@ impl AudioEngineHandle {
                 .and_then(|id| q.list.iter().position(|t| t.id == id))
                 .unwrap_or(0);
             let prev_idx = (cur_idx + q.list.len() - 1) % q.list.len();
+            q.random_offset = None;
             q.play_id = Some(q.list[prev_idx].id.clone());
             Some(q.list[prev_idx].clone())
         };
@@ -1233,6 +1304,7 @@ fn is_bili_media(src: &str) -> bool {
 struct Media {
     input: mpv::Input,
     spectrum_src: String,
+    feed: Option<Feed>,
 }
 
 impl Media {
@@ -1240,6 +1312,7 @@ impl Media {
         Self {
             input: mpv::Input::file(file),
             spectrum_src: path,
+            feed: None,
         }
     }
     fn stream(reader: HttpAudio, url: String) -> Self {
@@ -1247,11 +1320,16 @@ impl Media {
         Self {
             input: mpv::Input::new(reader, len),
             spectrum_src: url,
+            feed: None,
         }
     }
 }
 
-fn open_media_source(engine: &AudioEngineHandle, src: &str) -> Result<Media, String> {
+fn open_media_source(
+    engine: &AudioEngineHandle,
+    src: &str,
+    lease: &mut Lease,
+) -> Result<Media, String> {
     if let Some(rest) = src.strip_prefix("biu-webdav://audio/") {
         let (list_id, track_id) = rest.split_once('/').ok_or("无效的 WebDAV 链接")?;
         let (client, track, cache_audio) = engine.webdav.open_track(list_id, track_id)?;
@@ -1265,26 +1343,21 @@ fn open_media_source(engine: &AudioEngineHandle, src: &str) -> Result<Media, Str
                 return Ok(Media::file(file, cached.to_string_lossy().into_owned()));
             }
         }
-        let app = engine.app_handle.read().clone().ok_or("应用尚未就绪")?;
-        let state = app.state::<Arc<crate::state::AppState>>();
-        let url = format!(
-            "{}/webdav/audio/{}/{}?token={}",
-            state.media_base_url(),
-            urlencoding::encode(list_id),
-            urlencoding::encode(track_id),
-            state.media_token
-        );
-        let reader = HttpAudio::open_sized(
-            engine.http.media_client(true)?,
-            url.clone(),
-            Default::default(),
-            track.size,
-        )
-        .map_err(|err| format!("无法读取 WebDAV 音频: {err}"))?;
-        if cache_audio {
-            engine.webdav.cache_audio(client, track, ver);
-        }
-        return Ok(Media::stream(reader, url));
+        let reader = lease
+            .open(
+                client,
+                track.path,
+                track.size,
+                &ver,
+                cache_audio.then_some(&engine.webdav.cache),
+            )
+            .map_err(|err| format!("无法读取 WebDAV 音频: {err}"))?;
+        let len = reader.byte_len();
+        return Ok(Media {
+            feed: Some(reader.feed.clone()),
+            input: mpv::Input::new(reader, len),
+            spectrum_src: src.to_owned(),
+        });
     }
 
     #[cfg(target_os = "android")]
@@ -1361,6 +1434,7 @@ fn run_player(
     src: &str,
     mut offset: f64,
     ready: &mut Option<Ready>,
+    mut lease: Lease,
 ) -> Result<(), String> {
     let core = &engine.core;
     let current = || core.generation.load(Ordering::SeqCst) == gen;
@@ -1368,7 +1442,8 @@ fn run_player(
         let Media {
             input,
             spectrum_src,
-        } = open_media_source(engine, src)?;
+            feed,
+        } = open_media_source(engine, src, &mut lease)?;
         if !current() {
             break;
         }
@@ -1406,6 +1481,7 @@ fn run_player(
             if !current() {
                 return Ok(());
             }
+            let restarting_loop = !started && ready.is_none();
             let restart = match event {
                 mpv::Event::End => {
                     if !started {
@@ -1452,8 +1528,11 @@ fn run_player(
                     }
                 }
             }
+            if restart && restarting_loop && src.starts_with("biu-webdav://audio/") {
+                engine.emit_state();
+            }
             if started && !seeking {
-                spectrum.update(engine, &spectrum_src);
+                spectrum.update(engine, &spectrum_src, feed.as_ref());
             }
         }
         drop(spectrum);
@@ -1537,6 +1616,30 @@ fn create_hidden_message_hwnd() -> Option<*mut std::ffi::c_void> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn prefetch_follows_the_real_queue_and_never_changes_play_id() {
+        let mut queue: NativeQueueSnapshot = serde_json::from_value(serde_json::json!({
+            "list": (["a", "b", "c"].map(|id| serde_json::json!({"id":id,"type":"audio","title":id,"source":"webdav","webDavListId":"list"}))),
+            "playId":"a","playMode":PLAY_MODE_LOOP, "shouldKeepPagesOrderInRandomPlayMode":true
+        })).unwrap();
+        assert_eq!(queue.upcoming().unwrap().id, "b");
+        queue.play_mode = PLAY_MODE_RANDOM;
+        queue.random_offset = Some(2);
+        assert_eq!(queue.upcoming().unwrap().id, "c");
+        assert_eq!(queue.next_index(0), 2);
+        queue.next_id = Some("b".into());
+        assert_eq!(queue.upcoming().unwrap().id, "b");
+        assert_eq!(queue.play_id.as_deref(), Some("a"));
+        queue.next_id = None;
+        queue.play_id = Some("c".into());
+        queue.play_mode = PLAY_MODE_SEQUENCE;
+        assert!(queue.upcoming().is_none());
+        queue.play_mode = PLAY_MODE_SINGLE;
+        assert!(queue.upcoming().is_none());
+        queue.play_mode = PLAY_MODE_LOOP;
+        assert_eq!(queue.upcoming().unwrap().id, "a");
+    }
+
     #[test]
     fn background_playback_honors_frontend_quality_and_mirrors() {
         let data = serde_json::json!({"data":{"dash":{"dolby":{"audio":[{"baseUrl":"dolby"}]},

@@ -73,10 +73,11 @@ const MiniVolume = memo(function MiniVolume({ post }: { post: PostCommand }) {
 });
 
 const MiniPlayer = () => {
-  const { isSingle, isPlaying, title, duration, playMode } = usePlayState(
+  const { isSingle, isPlaying, isLoading, title, duration, playMode } = usePlayState(
     useShallow(state => ({
       isSingle: state.isSingle,
       isPlaying: state.isPlaying,
+      isLoading: state.isLoading,
       title: state.title,
       duration: state.duration,
       playMode: state.playMode,
@@ -130,6 +131,7 @@ const MiniPlayer = () => {
         updatePlayState({
           isSingle: Boolean(snap.isSingle),
           isPlaying: snap.isPlaying,
+          isLoading: snap.isLoading,
           title: snap.title,
           cover: snap.cover,
           duration: Number(snap.duration ?? 0),
@@ -273,7 +275,9 @@ const MiniPlayer = () => {
                 <RiSkipBackFill size={18} />
               </Button>
               <Button
-                isDisabled={!title}
+                isDisabled={!title || isLoading}
+                isLoading={isLoading}
+                aria-label={isLoading ? "正在加载远程歌曲" : isPlaying ? "暂停" : "播放"}
                 isIconOnly
                 size="sm"
                 variant="light"
@@ -283,7 +287,7 @@ const MiniPlayer = () => {
                 }}
                 className="text-primary window-no-drag"
               >
-                {isPlaying ? <RiPauseCircleFill size={28} /> : <RiPlayCircleFill size={28} />}
+                {isLoading ? null : isPlaying ? <RiPauseCircleFill size={28} /> : <RiPlayCircleFill size={28} />}
               </Button>
               <Button
                 isDisabled={!title || isSingle}
