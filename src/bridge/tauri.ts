@@ -81,12 +81,12 @@ export function createTauriElectronAPI(): ElectronAPI {
     onPlayerCommand: cb => subscribeEvent<"prev" | "next" | "toggle">("player://command", cb),
 
     getAppVersion: () => invoke<string>("app_get_version"),
-    isSupportAutoUpdate: () => !window.__BIUBIU_RUNTIME__?.portable,
+    usesSystemInstaller: () => window.__BIUBIU_RUNTIME__?.systemInstaller ?? platform === "android",
     checkAppUpdate: () => invoke<CheckAppUpdateResult>("updater_check"),
     onUpdateAvailable: cb => subscribeEvent<AppUpdateReleaseInfo>("updater://available", cb),
-    downloadAppUpdate: () => invoke("updater_download"),
-    onDownloadAppProgress: cb => subscribeEvent<DownloadAppMessage>("updater://progress", cb),
-    quitAndInstall: () => invoke("updater_install"),
+    downloadAndInstallUpdate: version => invoke<AppUpdateProgress>("updater_download_and_install", { version }),
+    getUpdateProgress: () => invoke<AppUpdateProgress | null>("updater_progress"),
+    onUpdateProgress: cb => subscribeEvent<AppUpdateProgress>("updater://progress", cb),
 
     toggleMiniPlayer: () => invoke("mini_player_toggle"),
     onMiniPlayerClosed: listener => subscribeEvent<void>("mini://closed", () => listener()),

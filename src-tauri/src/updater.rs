@@ -1,5 +1,6 @@
 use sha2::{Digest, Sha256};
-use std::path::{Path, PathBuf};
+use std::path::Path;
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -12,15 +13,16 @@ use tokio::io::AsyncWriteExt;
 
 use crate::state::AppState;
 
+#[cfg(desktop)]
+mod desktop;
+
 const GITHUB_RELEASES_URL: &str = "https://api.github.com/repos/Hit-Mickey/biubiu/releases/latest";
 
 #[derive(Debug, Default)]
 pub struct UpdaterState {
-    pub latest_version: Option<String>,
-    pub release_notes: Option<String>,
+    latest_version: Option<String>,
     asset: Option<GithubAsset>,
-    downloaded_file: Option<(PathBuf, String)>,
-    pub is_downloading: bool,
+    pub progress: Option<UpdateProgress>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -57,21 +59,55 @@ pub struct DownloadAppProgressInfo {
 }
 
 #[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct DownloadInfo {
-    pub file_path: String,
+#[serde(
+    tag = "status",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
+pub enum UpdateProgress {
+    Downloading {
+        progress: Option<DownloadAppProgressInfo>,
+    },
+    Installing,
+    Restarting,
+    Opened,
+    #[cfg(desktop)]
+    Manual {
+        file_path: std::path::PathBuf,
+        message: String,
+    },
+    Error {
+        message: String,
+    },
 }
 
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct DownloadAppMessage {
-    pub status: &'static str,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub process_info: Option<DownloadAppProgressInfo>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub download_info: Option<DownloadInfo>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub error: Option<String>,
+impl UpdaterState {
+    fn active(&self) -> Option<&UpdateProgress> {
+        self.progress.as_ref().filter(|progress| {
+            matches!(
+                progress,
+                UpdateProgress::Downloading { .. }
+                    | UpdateProgress::Installing
+                    | UpdateProgress::Restarting
+            )
+        })
+    }
+
+    fn begin(&mut self, version: &str) -> Result<GithubAsset, String> {
+        if self.active().is_some() {
+            return Err("更新正在进行中".into());
+        }
+        if self.latest_version.as_deref() != Some(version) {
+            return Err("发布版本已变更，请重新检查更新".into());
+        }
+        let asset = self
+            .asset
+            .clone()
+            .ok_or("该正式版没有本系统和架构的安装包")?;
+        verified_digest(&asset)?;
+        self.progress = Some(UpdateProgress::Downloading { progress: None });
+        Ok(asset)
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -112,11 +148,10 @@ pub async fn check_for_updates(state: &AppState) -> CheckAppUpdateResult {
                 .cloned();
             {
                 let mut u = state.updater.lock();
-                if u.asset != asset {
-                    u.downloaded_file = None;
+                if u.active().is_none() && u.asset != asset {
+                    u.progress = None;
                 }
                 u.latest_version = Some(latest_clean.clone());
-                u.release_notes = release.body.clone();
                 u.asset = asset;
             }
 
@@ -181,12 +216,17 @@ async fn fetch_latest_release(state: &AppState) -> Result<Option<GithubRelease>,
     Ok((!release.draft && !release.prerelease).then_some(release))
 }
 
-pub fn is_portable() -> bool {
+fn is_portable() -> bool {
     cfg!(windows)
         && std::env::current_exe()
             .ok()
             .and_then(|p| p.parent().map(|dir| dir.join("portable.flag")))
             .is_some_and(|p| p.is_file())
+}
+
+pub fn uses_system_installer() -> bool {
+    cfg!(target_os = "android")
+        || (cfg!(target_os = "linux") && std::env::var_os("APPIMAGE").is_none())
 }
 
 fn select_platform_asset<'a>(
@@ -201,11 +241,11 @@ fn select_platform_asset<'a>(
     }
     let suffixes: &[&str] = match os {
         "windows" if is_portable() => &["-portable.zip"],
-        "windows" => &["-setup.exe", ".msi"],
-        "macos" => &[".dmg"],
+        "windows" => &["-setup.exe"],
+        "macos" => &[".zip", ".dmg"],
         "linux" if std::env::var_os("APPIMAGE").is_some() => &[".appimage"],
-        "linux" if Path::new("/etc/debian_version").exists() => &[".deb", ".appimage"],
-        "linux" => &[".rpm", ".appimage"],
+        "linux" if Path::new("/etc/debian_version").exists() => &[".deb"],
+        "linux" => &[".rpm"],
         _ => return None,
     };
     let aliases: &[&str] = match arch {
@@ -217,6 +257,7 @@ fn select_platform_asset<'a>(
         assets.iter().find(|asset| {
             let name = asset.name.to_ascii_lowercase();
             name.ends_with(suffix)
+                && (*suffix != ".zip" || name.contains("_macos-"))
                 && aliases.iter().any(|alias| {
                     name.match_indices(alias).any(|(index, token)| {
                         let after = &name[index + token.len()..];
@@ -229,7 +270,9 @@ fn select_platform_asset<'a>(
 }
 
 fn verified_digest(asset: &GithubAsset) -> Result<&str, String> {
-    if Path::new(&asset.name).file_name().and_then(|n| n.to_str()) != Some(asset.name.as_str())
+    if asset.size == 0
+        || Path::new(&asset.name).file_name().and_then(|n| n.to_str()) != Some(asset.name.as_str())
+        || asset.browser_download_url.rsplit('/').next() != Some(asset.name.as_str())
         || !asset
             .name
             .bytes()
@@ -248,66 +291,74 @@ fn verified_digest(asset: &GithubAsset) -> Result<&str, String> {
         .ok_or_else(|| "发布资源缺少 SHA-256 校验值".into())
 }
 
-pub async fn download_update(app: AppHandle, state: Arc<AppState>) -> Result<(), String> {
-    let asset = {
-        let mut u = state.updater.lock();
-        if u.is_downloading {
-            return Ok(());
-        }
-        let asset = u.asset.clone().ok_or("该正式版没有本系统和架构的安装包")?;
-        verified_digest(&asset)?;
-        u.is_downloading = true;
-        u.downloaded_file = None;
-        asset
-    };
-
-    let mut result = stream_installer(&app, &state, &asset).await;
-    {
-        let mut u = state.updater.lock();
-        u.is_downloading = false;
-        if u.asset.as_ref() != Some(&asset) {
-            result = Err("发布版本已变更，请重新下载".into());
-        }
-        if let Ok(file) = &result {
-            u.downloaded_file = Some((file.clone(), verified_digest(&asset)?.to_string()));
-        }
-    }
-    match result {
-        Ok(file_path) => {
-            let _ = app.emit(
-                "updater://progress",
-                DownloadAppMessage {
-                    status: "downloaded",
-                    process_info: None,
-                    download_info: Some(DownloadInfo {
-                        file_path: file_path.to_string_lossy().to_string(),
-                    }),
-                    error: None,
-                },
-            );
-            Ok(())
-        }
-        Err(err) => {
-            let _ = app.emit(
-                "updater://progress",
-                DownloadAppMessage {
-                    status: "error",
-                    process_info: None,
-                    download_info: None,
-                    error: Some(err.clone()),
-                },
-            );
-            Err(err)
-        }
-    }
+fn report(app: &AppHandle, state: &AppState, progress: UpdateProgress) {
+    state.updater.lock().progress = Some(progress.clone());
+    let _ = app.emit("updater://progress", progress);
 }
 
-async fn stream_installer(
+// Only this explicit user action can install an update. A check, progress event or
+// recreated WebView must never launch an installer.
+pub async fn download_and_install(
+    app: AppHandle,
+    state: Arc<AppState>,
+    version: String,
+) -> Result<UpdateProgress, String> {
+    let asset = {
+        let mut updater = state.updater.lock();
+        if let Some(progress) = updater.active() {
+            return Ok(progress.clone());
+        }
+        updater.begin(&version)?
+    };
+
+    let result = prepare_update(&app, &state, &asset)
+        .await
+        .unwrap_or_else(|message| UpdateProgress::Error { message });
+    report(&app, &state, result.clone());
+    #[cfg(desktop)]
+    if matches!(result, UpdateProgress::Restarting) {
+        #[cfg(windows)]
+        if asset.name.to_ascii_lowercase().ends_with("-setup.exe") {
+            // NSIS waits for this process, then starts the installed version.
+            crate::window_mgr::request_quit(&app, &state);
+            return Ok(result);
+        }
+        crate::window_mgr::request_restart(&app, &state);
+    }
+    Ok(result)
+}
+
+fn matches_asset(file: &Path, asset: &GithubAsset) -> bool {
+    let Ok(expected) = verified_digest(asset) else {
+        return false;
+    };
+    let Ok(metadata) = file.symlink_metadata() else {
+        return false;
+    };
+    if !metadata.is_file() || metadata.len() != asset.size {
+        return false;
+    }
+    let Ok(mut source) = std::fs::File::open(file) else {
+        return false;
+    };
+    let mut hash = Sha256::new();
+    std::io::copy(&mut source, &mut hash).is_ok_and(|len| len == asset.size)
+        && expected.eq_ignore_ascii_case(&hex::encode(hash.finalize()))
+}
+
+async fn verify_file(file: &Path, asset: &GithubAsset) -> Result<bool, String> {
+    let file = file.to_owned();
+    let asset = asset.clone();
+    tokio::task::spawn_blocking(move || matches_asset(&file, &asset))
+        .await
+        .map_err(|e| format!("校验安装包失败: {e}"))
+}
+
+async fn prepare_update(
     app: &AppHandle,
     state: &AppState,
     asset: &GithubAsset,
-) -> Result<PathBuf, String> {
-    let expected = verified_digest(asset)?;
+) -> Result<UpdateProgress, String> {
     #[cfg(target_os = "android")]
     let update_dir = state.data_dir.join("files").join("updates");
     #[cfg(desktop)]
@@ -316,6 +367,57 @@ async fn stream_installer(
         .await
         .map_err(|e| e.to_string())?;
     let dest = update_dir.join(&asset.name);
+
+    // Reopening a cancelled system installer can reuse a verified local package.
+    if !verify_file(&dest, asset).await? {
+        stream_installer(app, state, asset, &dest).await?;
+        if !verify_file(&dest, asset).await? {
+            return Err("安装包校验失败，请重试".into());
+        }
+    }
+    #[cfg(target_os = "android")]
+    if !crate::android::foreground() {
+        // Do not launch an activity over another app. Resume the same user-initiated
+        // update when BiuBiu returns to the foreground, without polling.
+        crate::android::wait_for_foreground().await;
+        if !verify_file(&dest, asset).await? {
+            return Err("安装包校验失败，请重试".into());
+        }
+    }
+    if state.updater.lock().asset.as_ref() != Some(asset) {
+        return Err("发布版本已变更，请重新下载".into());
+    }
+    if state.is_quitting.load(Ordering::SeqCst) {
+        return Err("应用正在退出，已取消安装".into());
+    }
+    report(app, state, UpdateProgress::Installing);
+    #[cfg(target_os = "android")]
+    {
+        state.audio.save_progress();
+        state.http.save_cookies();
+        crate::android::open_file(&dest, "application/vnd.android.package-archive").await?;
+        Ok(UpdateProgress::Opened)
+    }
+    #[cfg(desktop)]
+    {
+        if uses_system_installer() {
+            state.audio.save_progress();
+            state.http.save_cookies();
+        }
+        tokio::task::spawn_blocking(move || desktop::install(&dest))
+            .await
+            .map_err(|e| format!("启动更新失败: {e}"))
+    }
+}
+
+async fn stream_installer(
+    app: &AppHandle,
+    state: &AppState,
+    asset: &GithubAsset,
+    dest: &Path,
+) -> Result<(), String> {
+    let expected = verified_digest(asset)?;
+    let update_dir = dest.parent().ok_or("安装包路径无效")?;
 
     let resp = state
         .http
@@ -331,7 +433,7 @@ async fn stream_installer(
     }
 
     let total = asset.size;
-    let tmp = tempfile::NamedTempFile::new_in(&update_dir).map_err(|e| e.to_string())?;
+    let tmp = tempfile::NamedTempFile::new_in(update_dir).map_err(|e| e.to_string())?;
     let (file, temp_path) = tmp.into_parts();
     let mut file = tokio::fs::File::from_std(file);
     let mut hash = Sha256::new();
@@ -344,6 +446,9 @@ async fn stream_installer(
 
     while let Some(chunk) = stream.next().await {
         let bytes = chunk.map_err(|e| format!("读取更新流失败: {e}"))?;
+        if bytes.len() as u64 > total - transferred {
+            return Err("安装包大小超过发布记录，请重新下载".into());
+        }
         hash.update(&bytes);
         file.write_all(&bytes)
             .await
@@ -356,24 +461,18 @@ async fn stream_installer(
             last_emit = Instant::now();
             let elapsed_secs = started.elapsed().as_secs_f64().max(0.001);
             let bps = (transferred as f64 / elapsed_secs) as u64;
-            let percent = if total > 0 {
-                ((transferred as f64 / total as f64) * 100.0).min(100.0)
-            } else {
-                0.0
-            };
-            let _ = app.emit(
-                "updater://progress",
-                DownloadAppMessage {
-                    status: "downloading",
-                    process_info: Some(DownloadAppProgressInfo {
+            let percent = (transferred as f64 / total as f64) * 100.0;
+            report(
+                app,
+                state,
+                UpdateProgress::Downloading {
+                    progress: Some(DownloadAppProgressInfo {
                         total,
                         delta: delta_acc,
                         transferred,
                         percent,
                         bytes_per_second: bps,
                     }),
-                    download_info: None,
-                    error: None,
                 },
             );
             delta_acc = 0;
@@ -385,99 +484,17 @@ async fn stream_installer(
     if transferred != total || !expected.eq_ignore_ascii_case(&hex::encode(hash.finalize())) {
         return Err("安装包大小或 SHA-256 校验失败，请重新下载".into());
     }
-    temp_path.persist(&dest).map_err(|e| e.to_string())?;
-    Ok(dest)
-}
-
-pub fn install_update(app: &AppHandle, state: &AppState) -> Result<(), String> {
-    let (file, expected) = state
-        .updater
-        .lock()
-        .downloaded_file
-        .clone()
-        .ok_or_else(|| "尚未下载安装包".to_string())?;
-
-    if !file.is_file() {
-        return Err("更新安装包文件不存在".to_string());
-    }
-
-    let mut source = std::fs::File::open(&file).map_err(|e| e.to_string())?;
-    let mut hash = Sha256::new();
-    std::io::copy(&mut source, &mut hash).map_err(|e| e.to_string())?;
-    if !expected.eq_ignore_ascii_case(&hex::encode(hash.finalize())) {
-        return Err("安装包校验失败".into());
-    }
-    drop(source);
-    #[cfg(target_os = "android")]
-    {
-        crate::android::open_file(&file, "application/vnd.android.package-archive")?;
-    }
-
-    #[cfg(target_os = "windows")]
-    {
-        let mut cmd = if file.extension().is_some_and(|e| e == "msi") {
-            let mut cmd = std::process::Command::new("msiexec.exe");
-            cmd.arg("/i").arg(&file);
-            cmd
-        } else {
-            std::process::Command::new(&file)
-        };
-        cmd.spawn().map_err(|e| format!("启动安装程序失败: {e}"))?;
-    }
-
-    #[cfg(target_os = "macos")]
-    {
-        std::process::Command::new("open")
-            .arg(&file)
-            .spawn()
-            .map_err(|e| format!("打开安装包失败: {e}"))?;
-    }
-
-    #[cfg(target_os = "linux")]
-    {
-        if file
-            .extension()
-            .is_some_and(|e| e.eq_ignore_ascii_case("AppImage"))
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let installed = std::env::var_os("APPIMAGE")
-                .map(PathBuf::from)
-                .ok_or("请手动替换 AppImage")?;
-            let parent = installed.parent().ok_or("原 AppImage 路径无效")?;
-            let mut tmp = tempfile::NamedTempFile::new_in(parent).map_err(|e| e.to_string())?;
-            std::io::copy(
-                &mut std::fs::File::open(&file).map_err(|e| e.to_string())?,
-                &mut tmp,
-            )
-            .map_err(|e| e.to_string())?;
-            tmp.as_file()
-                .set_permissions(std::fs::Permissions::from_mode(0o755))
-                .map_err(|e| e.to_string())?;
-            tmp.persist(&installed).map_err(|e| e.to_string())?;
-        } else {
-            std::process::Command::new("xdg-open")
-                .arg(&file)
-                .spawn()
-                .map_err(|e| e.to_string())?;
-        }
-    }
-
-    #[cfg(desktop)]
-    {
-        state
-            .is_quitting
-            .store(true, std::sync::atomic::Ordering::SeqCst);
-        state.downloads.quit_and_save();
-        app.exit(0);
-    }
-    #[cfg(target_os = "android")]
-    let _ = app;
+    temp_path.persist(dest).map_err(|e| e.to_string())?;
     Ok(())
 }
 
 pub fn start_background_update_check(app: AppHandle) {
     tauri::async_runtime::spawn(async move {
         tokio::time::sleep(Duration::from_secs(8)).await;
+        #[cfg(windows)]
+        if is_portable() {
+            let _ = tokio::task::spawn_blocking(desktop::portable::cleanup_previous).await;
+        }
         let mut interval = tokio::time::interval(Duration::from_secs(3600));
         loop {
             interval.tick().await;
@@ -499,16 +516,19 @@ pub fn start_background_update_check(app: AppHandle) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[test]
-    fn installers_match_architecture_and_require_a_digest() {
-        let asset = |name: &str| GithubAsset {
+    fn asset(name: &str) -> GithubAsset {
+        GithubAsset {
             name: name.into(),
             browser_download_url: format!(
                 "https://github.com/Hit-Mickey/biubiu/releases/download/v2.0.0/{name}"
             ),
             size: 4,
-            digest: Some(format!("sha256:{}", "a".repeat(64))),
-        };
+            digest: Some(format!("sha256:{}", hex::encode(Sha256::digest(b"test")))),
+        }
+    }
+
+    #[test]
+    fn installers_match_architecture_and_require_a_digest() {
         let assets = [
             asset("BiuBiu_arm64-setup.exe"),
             asset("BiuBiu_x64-setup.exe"),
@@ -538,5 +558,65 @@ mod tests {
         let mut invalid = assets[1].clone();
         invalid.digest = None;
         assert!(verified_digest(&invalid).is_err());
+    }
+
+    #[test]
+    fn macos_prefers_application_zip_and_never_uses_windows_portable() {
+        let assets = [
+            asset("BiuBiu_2.0.0_windows-x64-portable.zip"),
+            asset("BiuBiu_2.0.0_x64.dmg"),
+            asset("BiuBiu_2.0.0_macos-arm64.zip"),
+            asset("BiuBiu_2.0.0_macos-x64.zip"),
+        ];
+        assert!(select_platform_asset(&assets[..1], "macos", "x86_64").is_none());
+        assert_eq!(
+            select_platform_asset(&assets, "macos", "x86_64"),
+            Some(&assets[3])
+        );
+        assert_eq!(
+            select_platform_asset(&assets, "macos", "aarch64"),
+            Some(&assets[2])
+        );
+    }
+
+    #[test]
+    fn update_requires_matching_version_and_only_one_active_install() {
+        let mut state = UpdaterState {
+            latest_version: Some("2.0.0".into()),
+            asset: Some(asset("BiuBiu_x64-setup.exe")),
+            ..Default::default()
+        };
+        assert!(state.begin("1.0.0").is_err());
+        assert!(state.progress.is_none());
+        state.begin("2.0.0").unwrap();
+        assert!(state.begin("2.0.0").is_err());
+        for progress in [UpdateProgress::Installing, UpdateProgress::Restarting] {
+            state.progress = Some(progress);
+            assert!(state.begin("2.0.0").is_err());
+        }
+        state.progress = Some(UpdateProgress::Opened);
+        assert!(state.begin("2.0.0").is_ok());
+        state.progress = Some(UpdateProgress::Error {
+            message: "failed".into(),
+        });
+        assert!(state.begin("2.0.0").is_ok());
+    }
+
+    #[test]
+    fn cached_installer_has_to_pass_size_hash_and_origin_checks_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut package = asset("BiuBiu_2.0.0_android.apk");
+        let file = dir.path().join(&package.name);
+        assert!(!matches_asset(&file, &package));
+        std::fs::write(&file, b"test").unwrap();
+        assert!(matches_asset(&file, &package));
+        std::fs::write(&file, b"fake").unwrap();
+        assert!(!matches_asset(&file, &package));
+        std::fs::write(&file, b"test").unwrap();
+        package.size += 1;
+        assert!(!matches_asset(&file, &package));
+        package.size -= 1;
+        package.browser_download_url = "https://example.org/BiuBiu_2.0.0_android.apk".into();
+        assert!(!matches_asset(&file, &package));
     }
 }

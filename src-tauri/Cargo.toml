@@ -1,6 +1,6 @@
 [package]
 name = "biubiu"
-version = "2.1.3"
+version = "2.1.4"
 description = "Cross-platform music player for Bilibili, local files and WebDAV"
 authors = ["Hit-Mickey"]
 edition = "2021"
@@ -80,6 +80,7 @@ windows = { version = "0.58", features = [
 
 [target.'cfg(target_os = "macos")'.dependencies]
 keyring = { version = "3", features = ["apple-native"] }
+libc = "0.2"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 keyring = { version = "3", features = ["sync-secret-service", "crypto-rust"] }

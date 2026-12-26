@@ -401,6 +401,14 @@ pub fn handle_run_window_event(
 }
 
 pub fn request_quit(app: &AppHandle, state: &Arc<AppState>) {
+    request_shutdown(app, state, false);
+}
+
+pub fn request_restart(app: &AppHandle, state: &Arc<AppState>) {
+    request_shutdown(app, state, true);
+}
+
+fn request_shutdown(app: &AppHandle, state: &Arc<AppState>, restart: bool) {
     if state.is_quitting.swap(true, Ordering::SeqCst) {
         return;
     }
@@ -412,6 +420,11 @@ pub fn request_quit(app: &AppHandle, state: &Arc<AppState>) {
         state.audio.save_progress();
         state.audio.stop();
         state.http.save_cookies();
+        if restart {
+            // Mark the restart before closing the last window can end the event loop.
+            app.request_restart();
+            return;
+        }
         destroy_window_and_wait(&app, &state.window_lifecycle, "desktop-lyrics").await;
         destroy_window_and_wait(&app, &state.window_lifecycle, "mini").await;
         destroy_window_and_wait(&app, &state.window_lifecycle, "main").await;

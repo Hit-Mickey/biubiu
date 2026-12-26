@@ -489,16 +489,17 @@ pub async fn updater_check(
 }
 
 #[tauri::command]
-pub async fn updater_download(
+pub async fn updater_download_and_install(
     app: AppHandle,
     state: State<'_, Arc<AppState>>,
-) -> Result<(), String> {
-    updater::download_update(app, state.inner().clone()).await
+    version: String,
+) -> Result<updater::UpdateProgress, String> {
+    updater::download_and_install(app, state.inner().clone(), version).await
 }
 
 #[tauri::command]
-pub fn updater_install(app: AppHandle, state: State<'_, Arc<AppState>>) -> Result<(), String> {
-    updater::install_update(&app, state.inner())
+pub fn updater_progress(state: State<'_, Arc<AppState>>) -> Option<updater::UpdateProgress> {
+    state.updater.lock().progress.clone()
 }
 
 // ======================== Window, Mini Player, Desktop Lyrics ========================

@@ -5,7 +5,7 @@ export interface InjectedRuntimeConfig {
   windowLabel?: string;
   migrationNotice?: string;
   pendingLegacyStorage?: boolean;
-  portable?: boolean;
+  systemInstaller?: boolean;
 }
 
 declare global {

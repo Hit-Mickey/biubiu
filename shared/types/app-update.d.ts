@@ -19,16 +19,8 @@ interface DownloadAppProgressInfo {
   bytesPerSecond: number;
 }
 
-type DownloadAppUpdateStatus = "downloading" | "downloaded" | "error";
-
-interface DownloadInfo {
-  /** 下载完成后的文件路径 */
-  filePath: string;
-}
-
-interface DownloadAppMessage {
-  status: DownloadAppUpdateStatus;
-  processInfo?: DownloadAppProgressInfo;
-  downloadInfo?: DownloadInfo;
-  error?: string;
-}
+type AppUpdateProgress =
+  | { status: "downloading"; progress: DownloadAppProgressInfo | null }
+  | { status: "installing" | "restarting" | "opened" }
+  | { status: "manual"; filePath: string; message: string }
+  | { status: "error"; message: string };

@@ -82,18 +82,16 @@ declare global {
     onPlayerCommand: (cb: (cmd: "prev" | "next" | "toggle") => void) => VoidFunction;
     /** 获取当前应用版本 */
     getAppVersion: () => Promise<string>;
-    /** 是否支持自动更新 */
-    isSupportAutoUpdate: () => boolean;
+    /** 是否需要在系统安装程序中确认更新 */
+    usesSystemInstaller: () => boolean;
     /** 检查更新 */
     checkAppUpdate: () => Promise<CheckAppUpdateResult>;
-    /** 监听应用更新下载进度 */
+    /** 监听新版本通知 */
     onUpdateAvailable: (cb: (updateInfo: AppUpdateReleaseInfo) => void) => VoidFunction;
-    /** 下载更新 */
-    downloadAppUpdate: () => Promise<void>;
-    /** 监听应用更新下载进度 */
-    onDownloadAppProgress: (cb: (payload: DownloadAppMessage) => void) => VoidFunction;
-    /** 安装更新 */
-    quitAndInstall: () => Promise<void>;
+    /** 下载、校验并安装用户选择的版本 */
+    downloadAndInstallUpdate: (version: string) => Promise<AppUpdateProgress>;
+    getUpdateProgress: () => Promise<AppUpdateProgress | null>;
+    onUpdateProgress: (cb: (payload: AppUpdateProgress) => void) => VoidFunction;
     /** 切换 mini/主窗口 */
     toggleMiniPlayer: () => Promise<void>;
     onMiniPlayerClosed: (listener: VoidFunction) => VoidFunction;

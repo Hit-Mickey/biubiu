@@ -17,6 +17,7 @@ static PLUGIN: OnceLock<PluginHandle<Wry>> = OnceLock::new();
 static APP: OnceLock<AppHandle> = OnceLock::new();
 pub static BINARY_DIR: OnceLock<std::path::PathBuf> = OnceLock::new();
 static FOREGROUND: AtomicBool = AtomicBool::new(true);
+static FOREGROUND_EVENT: tokio::sync::Notify = tokio::sync::Notify::const_new();
 
 pub fn plugin() -> TauriPlugin<Wry> {
     Builder::new("handset")
@@ -81,6 +82,12 @@ pub fn foreground() -> bool {
     FOREGROUND.load(Ordering::Acquire)
 }
 
+pub async fn wait_for_foreground() {
+    while !foreground() {
+        FOREGROUND_EVENT.notified().await;
+    }
+}
+
 // Android MediaSession sends controls to the same engine and queue as the play bar.
 #[no_mangle]
 extern "system" fn Java_com_hitmickey_biubiu_PhoneControls_command(
@@ -91,6 +98,9 @@ extern "system" fn Java_com_hitmickey_biubiu_PhoneControls_command(
 ) {
     if action == 0 {
         FOREGROUND.store(value != 0, Ordering::Release);
+        if value != 0 {
+            FOREGROUND_EVENT.notify_one();
+        }
         return;
     }
     let Some(state) = APP.get().and_then(|app| app.try_state::<Arc<AppState>>()) else {
@@ -132,10 +142,8 @@ pub fn open_document(uri: &str) -> Result<File, String> {
     Ok(unsafe { File::from_raw_fd(fd) })
 }
 
-pub fn open_file(path: &Path, mime: &str) -> Result<(), String> {
-    handle()?
-        .run_mobile_plugin("viewFile", json!({"path":path,"mime":mime}))
-        .map_err(|e| e.to_string())
+pub async fn open_file(path: &Path, mime: &str) -> Result<(), String> {
+    call("viewFile", json!({"path":path,"mime":mime})).await
 }
 
 #[tauri::command]

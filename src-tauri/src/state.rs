@@ -92,7 +92,7 @@ impl AppState {
             "token": self.media_token,
             "platform": platform,
             "windowLabel": window_label,
-            "portable": crate::updater::is_portable(),
+            "systemInstaller": crate::updater::uses_system_installer(),
             "migrationNotice": if window_label == "main" { self.migration_notice.lock().take() } else { None },
             "pendingLegacyStorage": window_label == "main" && self.data_dir.join("legacy-renderer.json").is_file(),
         });

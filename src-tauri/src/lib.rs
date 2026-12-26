@@ -126,8 +126,8 @@ pub fn run() {
             #[cfg(desktop)]
             commands::shortcut_unregister_all,
             commands::updater_check,
-            commands::updater_download,
-            commands::updater_install,
+            commands::updater_download_and_install,
+            commands::updater_progress,
             #[cfg(desktop)]
             commands::window_minimize,
             #[cfg(desktop)]

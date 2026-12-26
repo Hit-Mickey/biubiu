@@ -7,7 +7,7 @@
 </p>
 <p align="center">
   <a href="https://github.com/Hit-Mickey/biubiu/releases">
-    <img src="https://img.shields.io/badge/version-v2.1.3-blueviolet" alt="v2.1.3" />
+    <img src="https://img.shields.io/badge/version-v2.1.4-blueviolet" alt="v2.1.4" />
   </a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-PolyForm%20Noncommercial%201.0.0-orange.svg" alt="License" /></a>
 </p>
@@ -49,7 +49,11 @@
 | Linux              | x86_64、aarch64                | AppImage 依赖系统 libmpv，需要执行权限，可运行 `chmod +x BiuBiu_*.AppImage`。Debian / Ubuntu 可用 DEB，Fedora 系发行版可用 RPM。 |
 | Android 8.0 及以上 | ARM64、x86_64                  | 在含有 Android 安装包的发布中选择 `BiuBiu_版本号_android.apk`，打开后按系统提示安装。                           |
 
-应用启动后和运行期间会检查本仓库的最新正式版。「设置 → 关于应用」也可手动检查。点击「下载更新」会下载对应系统和架构的发布附件，并校验 GitHub 提供的 SHA-256。校验通过后，Windows 安装版可点击「退出并安装更新」，macOS 会打开 DMG，Linux 会打开系统安装工具或替换当前 AppImage。Windows 便携版可打开下载目录，退出程序后解压新 ZIP。
+应用启动后和运行期间会检查本仓库的最新正式版，也可在「设置 → 关于应用」手动检查。点击「下载并安装」后，BiuBiu 会在后台下载对应系统和架构的安装包，核对文件大小和 GitHub 提供的 SHA-256。关闭更新弹窗后下载会继续。
+
+- **Windows 安装版**会保存播放进度并退出。安装程序只显示进度，覆盖安装成功后自动启动新版。
+- **Windows 便携版、macOS 应用和 Linux AppImage** 会在原位置更新并自动重启。若目录不可写，可点击「查看安装包」手动更新。macOS 优先使用应用 ZIP，仅提供 DMG 时会打开磁盘映像。
+- **Android 和 Linux 的 DEB、RPM 安装包**会直接打开系统安装程序，请按系统提示确认。取消后可重新打开安装程序，校验通过的安装包可重复使用。
 
 ## Android 操作
 
@@ -146,7 +150,7 @@ APK 位于 `src-tauri/gen/android/app/build/outputs/apk/universal/debug/app-univ
 ## 发布新版本
 
 1. 将 `package.json`、`src-tauri/Cargo.toml` 和 `src-tauri/tauri.conf.json` 的版本改为相同的 SemVer 值，运行一次 Cargo 更新 `src-tauri/Cargo.lock`，并提交版本改动。
-2. 在目标提交上打标签并推送。例如，软件版本 `2.1.3` 对应标签 `v2.1.3`。
+2. 在目标提交上打标签并推送。例如，软件版本 `2.1.4` 对应标签 `v2.1.4`。
 3. GitHub Actions 的 **Release** 工作流会为 Windows、macOS 和 Linux 各构建 x64、ARM64 两种架构，并构建同时支持 ARM64 和 x86_64 的 Android APK。14 个桌面附件和 1 个正式签名 APK 全部通过校验后，工作流才会公开 GitHub Release。正式版和预发布版分别标记。
 4. 网页补发可在 **Actions → Release → Run workflow** 填入已有标签。手工选择分支且标签留空，只会生成该分支的测试构建，可在运行页面下载 Artifacts。已经公开的同名 Release 会保留。
 
