@@ -75,6 +75,49 @@ afterEach(async () => {
 });
 
 describe("current-track lyric view", () => {
+  it.each([false, true])("limits long subtitle DOM and keeps distant seeks mounted (mobile=%s)", async mobile => {
+    const lyrics = Array.from({ length: 1000 }, (_, i) => `[${i}:00]cue ${i}`).join("\n");
+    setBridge({ getTrackLyrics: vi.fn().mockResolvedValue({ lyrics }) });
+    const height = vi.spyOn(HTMLElement.prototype, "offsetHeight", "get").mockImplementation(function (
+      this: HTMLElement,
+    ) {
+      return this.hasAttribute("data-index") ? 44 : 460;
+    });
+    const width = vi.spyOn(HTMLElement.prototype, "offsetWidth", "get").mockReturnValue(360);
+    try {
+      await act(async () => root.render(<Lyrics item={track("long")} mobile={mobile} />));
+      for (const index of [0, 712, 999, 2]) {
+        await act(async () => usePlayProgress.getState().setCurrentTime(index * 60 + 5));
+        expect(host.querySelector(".lyric-strip")?.textContent).toBe(`cue ${index}`);
+        expect(host.querySelectorAll("[data-index]").length).toBeLessThan(60);
+      }
+    } finally {
+      height.mockRestore();
+      width.mockRestore();
+    }
+  });
+
+  it.each([false, true])("keeps the current cue across gaps, outro and backward seeks (mobile=%s)", async mobile => {
+    setBridge({
+      getTrackLyrics: vi.fn().mockResolvedValue({
+        lyrics: "[00:00]first<00:02>\n[00:03]\n[00:05]next<00:06>",
+      }),
+    });
+    await act(async () => root.render(<Lyrics item={track("gaps")} mobile={mobile} />));
+    for (const [time, expected] of [
+      [3.9, "first"],
+      [5, "next"],
+      [12, "next"],
+      [2, "first"],
+    ] as const) {
+      await act(async () => {
+        media.currentTime = time;
+        usePlayProgress.getState().setCurrentTime(time);
+        media.dispatchEvent(new Event("seeked"));
+      });
+      expect(host.querySelector(".lyric-strip")?.textContent).toBe(expected);
+    }
+  });
   it("uses the shared bilingual setting in the playback page without rereading the current song", async () => {
     const getWebDavLyrics = vi.fn().mockResolvedValue("[00:00]We ride all night 我们一路前行\n[00:05]Next");
     setBridge({ getTrackLyrics: vi.fn().mockResolvedValue({}), getWebDavLyrics });

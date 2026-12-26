@@ -45,6 +45,7 @@ const CoverView = memo(() => {
         removeWrapper
         radius="none"
         src={cover}
+        coverEdge={256}
         width={100}
         height="100%"
         params="672w_378h_1c.avif"

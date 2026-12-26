@@ -135,7 +135,8 @@ export function createTauriElectronAPI(): ElectronAPI {
     resolveLocalMusic: ids => invoke<Pick<LocalMusicItem, "id" | "path">[]>("local_music_resolve", { ids }),
     deleteLocalMusicFile: filePath => invoke<boolean>("local_music_delete_file", { filePath }),
 
-    getWebDavLibrary: () => invoke<WebDavLibrary>("webdav_get_library"),
+    getWebDavLibrary: selectedListId => invoke<WebDavLibrary>("webdav_get_library", { selectedListId }),
+    onWebDavTags: listener => subscribeEvent("webdav://tags", listener),
     onWebDavChange: listener => {
       let active = true;
       let unlisten: UnlistenFn | null = null;
@@ -189,9 +190,6 @@ export function createTauriDesktopLyricsAPI(): DesktopLyricsRendererAPI {
       return unlisten;
     },
     setLocked: locked => invoke("desktop_lyrics_set_locked", { locked }),
-    setUnlockHovered: hovered => {
-      void invoke("desktop_lyrics_set_unlock_hovered", { hovered }).catch(() => undefined);
-    },
     setAppearance: appearance => invoke("desktop_lyrics_set_appearance", { appearance }),
     close: () => {
       void invoke("desktop_lyrics_set_visible", { open: false }).catch(() => undefined);

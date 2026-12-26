@@ -214,6 +214,24 @@ async fn webdav_thumbnails_reuse_tag_probe_and_respect_lazy_lists_and_cache_clea
     let tagged = lib.get_track_metadata("lazy", &id).await.unwrap();
     assert!(tagged.has_cover && tagged.cover_version.is_some());
     check_thumbnail(&lazy).await;
+    let cover = format!("http://127.0.0.1:{port}/webdav/cover/lazy/{id}?token=test");
+    check_thumbnail(&format!("{cover}&edge=128")).await;
+    let small_player = reqwest::get(format!("{cover}&edge=256")).await.unwrap();
+    assert_eq!(small_player.headers()["content-type"], "image/jpeg");
+    let bytes = small_player.bytes().await.unwrap();
+    let image = image::load_from_memory(&bytes).unwrap();
+    assert!((129..=256).contains(&image.width()));
+    assert_eq!(image.width() * 3, image.height() * 4);
+    for suffix in ["", "&edge=999999"] {
+        let original = reqwest::get(format!("{cover}{suffix}"))
+            .await
+            .unwrap()
+            .bytes()
+            .await
+            .unwrap();
+        let rgb = image::load_from_memory(&original).unwrap().to_rgb8();
+        assert_eq!(rgb.dimensions(), (240, 180));
+    }
     assert_eq!(requests.load(Ordering::SeqCst), 1);
     lib.refresh_list("eager").await.unwrap();
     tokio::time::timeout(std::time::Duration::from_secs(5), async {
@@ -224,6 +242,12 @@ async fn webdav_thumbnails_reuse_tag_probe_and_respect_lazy_lists_and_cache_clea
     .await
     .unwrap();
     let id = lib.get_library().lists[1].tracks[0].id.clone();
+    let view = lib.library_view(Some("eager"));
+    assert_eq!(view.lists[0].name, "lazy");
+    assert!(view.lists[0].tracks.is_empty());
+    assert_eq!(view.lists[1].tracks[0].id, id);
+    assert_eq!(lib.library_view(Some("deleted")).lists[0].tracks.len(), 1);
+    assert_eq!(lib.get_library().lists[0].tracks.len(), 1);
     let eager = format!("{base}/eager/{id}?token=test");
     check_thumbnail(&eager).await;
     check_thumbnail(&eager).await;

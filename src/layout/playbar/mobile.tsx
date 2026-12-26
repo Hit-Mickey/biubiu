@@ -29,6 +29,7 @@ export default function PhonePlaybar() {
         <Image
           removeWrapper
           src={track?.pageCover || track?.cover}
+          coverEdge={window.devicePixelRatio > 2 ? 256 : 128}
           width={44}
           height={44}
           alt=""

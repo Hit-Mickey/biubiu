@@ -7,7 +7,7 @@
 </p>
 <p align="center">
   <a href="https://github.com/Hit-Mickey/biubiu/releases">
-    <img src="https://img.shields.io/badge/version-v2.1.5-blueviolet" alt="v2.1.5" />
+    <img src="https://img.shields.io/badge/version-v2.1.6-blueviolet" alt="v2.1.6" />
   </a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-PolyForm%20Noncommercial%201.0.0-orange.svg" alt="License" /></a>
 </p>
@@ -150,7 +150,7 @@ APK 位于 `src-tauri/gen/android/app/build/outputs/apk/universal/debug/app-univ
 ## 发布新版本
 
 1. 将 `package.json`、`src-tauri/Cargo.toml` 和 `src-tauri/tauri.conf.json` 的版本改为相同的 SemVer 值，运行一次 Cargo 更新 `src-tauri/Cargo.lock`，并提交版本改动。
-2. 在目标提交上打标签并推送。例如，软件版本 `2.1.5` 对应标签 `v2.1.5`。
+2. 在目标提交上打标签并推送。例如，软件版本 `2.1.6` 对应标签 `v2.1.6`。
 3. GitHub Actions 的 **Release** 工作流会为 Windows、macOS 和 Linux 各构建 x64、ARM64 两种架构，并构建同时支持 ARM64 和 x86_64 的 Android APK。14 个桌面附件和 1 个正式签名 APK 全部通过校验后，工作流才会公开 GitHub Release。正式版和预发布版分别标记。
 4. 网页补发可在 **Actions → Release → Run workflow** 填入已有标签。手工选择分支且标签留空，只会生成该分支的测试构建，可在运行页面下载 Artifacts。已经公开的同名 Release 会保留。
 

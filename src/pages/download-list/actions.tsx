@@ -1,5 +1,3 @@
-import { useEffect, useRef, useState } from "react";
-
 import { addToast, Tooltip } from "@heroui/react";
 import {
   RiDeleteBinLine,
@@ -13,60 +11,16 @@ import {
 import AsyncButton from "@/components/async-button";
 import { useModalStore } from "@/store/modal";
 
+import type { PendingAction } from "./use-pending-actions";
+
 interface Props {
   data: MediaDownloadTask;
+  pendingAction?: PendingAction;
+  lockAction: (action: PendingAction) => boolean;
 }
 
-type ActionKey = "open" | "pause" | "resume" | "retry" | "delete";
-
-const DownloadActions = ({ data }: Props) => {
+const DownloadActions = ({ data, pendingAction, lockAction }: Props) => {
   const onOpenConfirmModal = useModalStore(s => s.onOpenConfirmModal);
-
-  const [pendingAction, setPendingAction] = useState<ActionKey | null>(null);
-  const pendingTimeoutRef = useRef<number | null>(null);
-
-  const clearPendingTimeout = () => {
-    if (pendingTimeoutRef.current) {
-      window.clearTimeout(pendingTimeoutRef.current);
-      pendingTimeoutRef.current = null;
-    }
-  };
-
-  const lockAction = (key: ActionKey) => {
-    setPendingAction(key);
-    clearPendingTimeout();
-    pendingTimeoutRef.current = window.setTimeout(() => {
-      setPendingAction(null);
-      pendingTimeoutRef.current = null;
-    }, 2000);
-  };
-
-  useEffect(() => {
-    if (!pendingAction) {
-      clearPendingTimeout();
-      return;
-    }
-
-    if (pendingAction === "pause" && data.status !== "downloading") {
-      setPendingAction(null);
-      return;
-    }
-
-    if (pendingAction === "resume" && !["downloadPaused", "mergePaused", "convertPaused"].includes(data.status)) {
-      setPendingAction(null);
-      return;
-    }
-
-    if (pendingAction === "retry" && data.status !== "failed") {
-      setPendingAction(null);
-    }
-  }, [data.status, pendingAction]);
-
-  useEffect(() => {
-    return () => {
-      clearPendingTimeout();
-    };
-  }, []);
 
   const actions = [
     {
@@ -95,8 +49,7 @@ const DownloadActions = ({ data }: Props) => {
       className: "hover:text-warning",
       show: data.status === "downloading",
       onPress: async () => {
-        if (pendingAction) return;
-        lockAction("pause");
+        if (!lockAction("pause")) return;
         await window.electron.pauseMediaDownloadTask(data.id);
       },
     },
@@ -108,8 +61,7 @@ const DownloadActions = ({ data }: Props) => {
       className: "hover:text-success",
       show: ["downloadPaused", "mergePaused", "convertPaused"].includes(data.status),
       onPress: async () => {
-        if (pendingAction) return;
-        lockAction("resume");
+        if (!lockAction("resume")) return;
         await window.electron.resumeMediaDownloadTask(data.id);
       },
     },
@@ -119,8 +71,7 @@ const DownloadActions = ({ data }: Props) => {
       icon: <RiRefreshLine size={16} />,
       show: data.status === "failed",
       onPress: async () => {
-        if (pendingAction) return;
-        lockAction("retry");
+        if (!lockAction("retry")) return;
         await window.electron.retryMediaDownloadTask(data.id);
       },
     },
@@ -144,8 +95,7 @@ const DownloadActions = ({ data }: Props) => {
             description: "当前任务未下载完成，确认删除后将无法恢复",
             confirmText: "删除",
             onConfirm: async () => {
-              if (pendingAction) return false;
-              lockAction("delete");
+              if (!lockAction("delete")) return false;
               await window.electron.cancelMediaDownloadTask(data.id);
               return true;
             },
@@ -153,7 +103,7 @@ const DownloadActions = ({ data }: Props) => {
           return;
         }
 
-        lockAction("delete");
+        if (!lockAction("delete")) return;
         await window.electron.cancelMediaDownloadTask(data.id);
       },
     },

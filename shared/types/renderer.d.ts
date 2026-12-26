@@ -1,5 +1,12 @@
 import type { ExternalPlaylist, ExternalPlaylistRef } from "../external-playlist";
-import type { WebDavLibrary, WebDavListInput, WebDavPreferences, WebDavRemoveResult, WebDavTrack } from "../webdav";
+import type {
+  WebDavLibrary,
+  WebDavListInput,
+  WebDavPreferences,
+  WebDavRemoveResult,
+  WebDavTagsUpdate,
+  WebDavTrack,
+} from "../webdav";
 
 declare global {
   type AppPlatForm = "macos" | "windows" | "linux" | "android";
@@ -137,7 +144,8 @@ declare global {
     resolveLocalMusic: (ids: string[]) => Promise<Pick<LocalMusicItem, "id" | "path">[]>;
     /** 删除本地音乐文件 */
     deleteLocalMusicFile: (filePath: string) => Promise<boolean>;
-    getWebDavLibrary: () => Promise<WebDavLibrary>;
+    getWebDavLibrary: (selectedListId?: string) => Promise<WebDavLibrary>;
+    onWebDavTags: (listener: (update: WebDavTagsUpdate) => void) => VoidFunction;
     onWebDavChange: (listener: (removed: string[]) => void) => VoidFunction;
     testWebDavList: (list: WebDavListInput) => Promise<void>;
     saveWebDavList: (list: WebDavListInput) => Promise<{ id: string; passwordSessionOnly: boolean }>;

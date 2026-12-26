@@ -2,9 +2,8 @@ import { addToast } from "@heroui/react";
 import { remove } from "es-toolkit/array";
 import { uniqueId } from "es-toolkit/compat";
 import { create } from "zustand";
-import { createJSONStorage, persist, type StorageValue } from "zustand/middleware";
+import { persist } from "zustand/middleware";
 import { immer } from "zustand/middleware/immer";
-import { shallow } from "zustand/shallow";
 
 import type { WebDavList } from "@shared/webdav";
 
@@ -12,6 +11,7 @@ import { isTauriRuntime } from "@/bridge/env";
 import {
   NativeAudioAdapter,
   type NativeAudioStateSnapshot,
+  type NativeQueueTrack,
   syncNativeMetadata,
   syncNativeQueue,
 } from "@/bridge/native-audio";
@@ -26,6 +26,7 @@ import { getWebInterfaceView } from "@/service/web-interface-view";
 import { webDavMediaUrl } from "@shared/webdav";
 
 import { usePlayProgress } from "./play-progress";
+import { createPlayListStorage } from "./play-queue-storage";
 import { reconcileWebDavQueue } from "./webdav-queue";
 
 export type PlayDataType = "mv" | "audio";
@@ -103,27 +104,7 @@ interface State {
   shouldKeepPagesOrderInRandomPlayMode: boolean;
 }
 
-type PersistedPlayList = Omit<State, "isPlaying" | "isWebDavLoading">;
-
-function createPlayListStorage() {
-  const storage = createJSONStorage<PersistedPlayList>(() => localStorage);
-  if (!storage) return;
-  let previous: StorageValue<PersistedPlayList> | undefined;
-
-  return {
-    ...storage,
-    setItem(name: string, value: StorageValue<PersistedPlayList>) {
-      if (previous && previous.version === value.version && shallow(previous.state, value.state)) return;
-      const result = storage.setItem(name, value);
-      previous = value;
-      return result;
-    },
-    removeItem(name: string) {
-      previous = undefined;
-      return storage.removeItem(name);
-    },
-  };
-}
+export type PersistedPlayList = Omit<State, "isPlaying" | "isWebDavLoading">;
 
 export interface PlayItem {
   type: PlayDataType;
@@ -306,7 +287,6 @@ function playbackUrl(item: PlayData) {
   return item.audioUrl;
 }
 let suppressNativeTrackSwitch = false;
-let nativeQueueSyncTimer: number | undefined;
 let nativeTrackEventUnlisten: (() => void) | undefined;
 
 async function readWebDavLists() {
@@ -347,44 +327,92 @@ function shuffleOffset(playId: string, length: number) {
   return shuffle.offset;
 }
 
+function nativeTrack(item: PlayData): NativeQueueTrack {
+  return {
+    id: item.id,
+    title: item.title,
+    type: item.type,
+    source: item.source,
+    bvid: item.bvid,
+    aid: item.aid?.toString(),
+    cid: item.cid,
+    sid: item.sid,
+    audioUrl: playbackUrl(item),
+    cover: item.cover,
+    ownerName: item.ownerName,
+    pageTitle: item.pageTitle,
+    pageCover: item.pageCover,
+    pageIndex: item.pageIndex,
+    totalPage: item.totalPage,
+    duration: item.duration,
+    webDavListId: item.webDavListId,
+  };
+}
+
+let syncedList: PlayData[] | undefined;
+let queueSyncPending = false;
+let queueSyncRunning = false;
+let queueHydrating = false;
+
+function initializeAudio(init: () => Promise<void>) {
+  return async () => {
+    if (!isTauriRuntime()) return init();
+    if (queueHydrating) return;
+    // Reconcile resume IDs and adopt background playback before the first IPC.
+    queueHydrating = true;
+    try {
+      await init();
+    } finally {
+      queueHydrating = false;
+      scheduleNativeQueueSync();
+    }
+  };
+}
+
+function restoredNextId(state: State, playId: string, nextId?: string | null) {
+  // Older engines did not report nextId. Do not replay a request already
+  // consumed by the mini player while the main WebView was closed.
+  if (nextId === undefined) return state.nextId === playId ? undefined : state.nextId;
+  return nextId && state.list.some(item => item.id === nextId) ? nextId : undefined;
+}
+
 function scheduleNativeQueueSync() {
-  if (!isTauriRuntime()) return;
-  if (nativeQueueSyncTimer !== undefined) {
-    window.clearTimeout(nativeQueueSyncTimer);
-  }
-  nativeQueueSyncTimer = window.setTimeout(() => {
-    nativeQueueSyncTimer = undefined;
+  if (!isTauriRuntime() || queueHydrating || queueSyncPending) return;
+  queueSyncPending = true;
+  // Coalesce synchronous edits, including clear + restore. A timer can be
+  // suspended when Android backgrounds or the main window switches to mini.
+  if (!queueSyncRunning) queueMicrotask(flushNativeQueue);
+}
+
+async function flushNativeQueue() {
+  queueSyncRunning = true;
+  let retry = true;
+  while (queueSyncPending) {
+    queueSyncPending = false;
     const s = usePlayList.getState();
-    syncNativeQueue({
-      list: s.list.map(item => ({
-        id: item.id,
-        title: item.title,
-        type: item.type,
-        source: item.source,
-        bvid: item.bvid,
-        aid: item.aid?.toString(),
-        cid: item.cid,
-        sid: item.sid,
-        audioUrl: playbackUrl(item),
-        cover: item.cover,
-        ownerName: item.ownerName,
-        pageTitle: item.pageTitle,
-        pageCover: item.pageCover,
-        pageIndex: item.pageIndex,
-        totalPage: item.totalPage,
-        duration: item.duration,
-        webDavListId: item.webDavListId,
-      })),
-      playId: s.playId,
-      nextId: s.nextId,
-      randomOffset:
-        s.playMode === PlayMode.Random && s.playId && !s.nextId && s.list.length > 1
-          ? shuffleOffset(s.playId, s.list.length)
-          : undefined,
-      playMode: s.playMode,
-      shouldKeepPagesOrderInRandomPlayMode: s.shouldKeepPagesOrderInRandomPlayMode,
-    });
-  }, 80);
+    try {
+      // Only an acknowledged full snapshot can be followed by a list-less one.
+      await syncNativeQueue({
+        ...(s.list !== syncedList && { list: s.list.map(nativeTrack) }),
+        playId: s.playId,
+        nextId: s.nextId,
+        randomOffset:
+          s.playMode === PlayMode.Random && s.playId && !s.nextId && s.list.length > 1
+            ? shuffleOffset(s.playId, s.list.length)
+            : undefined,
+        playMode: s.playMode,
+        shouldKeepPagesOrderInRandomPlayMode: s.shouldKeepPagesOrderInRandomPlayMode,
+      });
+      syncedList = s.list;
+      retry = true;
+    } catch {
+      syncedList = undefined;
+      if (retry) queueSyncPending = true;
+      else log.warn("原生播放队列同步失败，下次更新时将重新同步");
+      retry = false;
+    }
+  }
+  queueSyncRunning = false;
 }
 
 const updatePlaybackState = () => {
@@ -602,13 +630,16 @@ export const usePlayList = create<State & Action>()(
         duration: undefined,
         shouldKeepPagesOrderInRandomPlayMode: true,
         list: [],
-        init: async () => {
+        init: initializeAudio(async () => {
           if (audio) {
             let hydratedFromBackend = false;
             if (isTauriRuntime() && audio instanceof NativeAudioAdapter) {
               const snap = await audio.hydrateFromBackend();
-              if (snap && (snap.isPlaying || snap.src)) {
-                hydratedFromBackend = true;
+              if (!snap?.queueReady) syncedList = undefined;
+              if (snap && (snap.isPlaying || snap.src || snap.queueReady)) {
+                hydratedFromBackend = Boolean(snap.isPlaying || snap.src);
+                const selected = snap.playId ? get().list.find(item => item.id === snap.playId) : undefined;
+                const nextId = selected && restoredNextId(get(), selected.id, snap.nextId);
                 suppressNativeTrackSwitch = true;
                 try {
                   set(state => {
@@ -617,24 +648,35 @@ export const usePlayList = create<State & Action>()(
                     state.isMuted = snap.muted;
                     state.rate = snap.rate || 1;
                     if (snap.duration > 0) state.duration = Math.round(snap.duration * 100) / 100;
-                    if (snap.playId && state.list.some(item => item.id === snap.playId)) {
-                      state.playId = snap.playId;
+                    if (selected) {
+                      state.playId = selected.id;
+                      state.nextId = nextId;
                     }
                     if (typeof snap.playMode === "number" && snap.playMode >= 1 && snap.playMode <= 4) {
                       state.playMode = snap.playMode as PlayMode;
                     }
                   });
-                  usePlayProgress.getState().setCurrentTime(Math.round((snap.currentTime || 0) * 100) / 100);
+                  if (
+                    selected &&
+                    snap.playMode === PlayMode.Random &&
+                    snap.randomOffset &&
+                    snap.randomOffset < get().list.length
+                  ) {
+                    shuffle = { playId: selected.id, length: get().list.length, offset: snap.randomOffset };
+                  }
+                  if (hydratedFromBackend)
+                    usePlayProgress.getState().setCurrentTime(Math.round((snap.currentTime || 0) * 100) / 100);
                 } finally {
                   suppressNativeTrackSwitch = false;
                 }
               }
-              if (snap && !snap.src) {
+              if (snap && !snap.src && !snap.queueReady) {
                 const resume = (await (
                   await import("@tauri-apps/api/core")
                 ).invoke("store_get", { name: "playback-resume" })) as
                   | {
                       playId?: string;
+                      nextId?: string | null;
                       webDavListId?: string;
                       title?: string;
                       duration?: number;
@@ -685,6 +727,7 @@ export const usePlayList = create<State & Action>()(
                       resume.position >= 0 && (!duration || resume.position < duration) ? resume.position : 0;
                     set({
                       playId: savedTrack.id,
+                      nextId: restoredNextId(get(), savedTrack.id, resume.nextId),
                       duration,
                       volume: resume.volume,
                       isMuted: resume.isMuted,
@@ -699,23 +742,24 @@ export const usePlayList = create<State & Action>()(
                 }
               }
               if (!nativeTrackEventUnlisten) {
-                void import("@tauri-apps/api/event")
+                await import("@tauri-apps/api/event")
                   .then(({ listen }) =>
                     listen<NativeAudioStateSnapshot>("audio://track-changed", event => {
                       const payload = event.payload;
                       if (!payload) return;
                       const changed =
-                        payload.playId &&
-                        payload.playId !== get().playId &&
-                        get().list.some(i => i.id === payload.playId);
+                        payload.playId && payload.playId !== get().playId
+                          ? get().list.find(i => i.id === payload.playId)
+                          : undefined;
                       if (changed && audio instanceof NativeAudioAdapter && !audio.adoptSnapshot(payload)) return;
+                      const nextId = changed && restoredNextId(get(), changed.id, payload.nextId);
                       suppressNativeTrackSwitch = true;
                       try {
                         usePlayList.setState(state => {
                           if (changed) {
-                            state.playId = payload.playId;
-                            state.duration =
-                              payload.duration || state.list.find(item => item.id === payload.playId)?.duration;
+                            state.playId = changed.id;
+                            state.nextId = nextId;
+                            state.duration = payload.duration || changed.duration;
                             state.isPlaying = payload.isPlaying;
                           }
                           if (typeof payload.playMode === "number" && payload.playMode >= 1 && payload.playMode <= 4) {
@@ -732,7 +776,8 @@ export const usePlayList = create<State & Action>()(
                   )
                   .then(fn => {
                     nativeTrackEventUnlisten = fn;
-                  });
+                  })
+                  .catch(() => log.warn("未能订阅原生播放状态"));
               }
             }
 
@@ -874,9 +919,8 @@ export const usePlayList = create<State & Action>()(
                 if (playItem.source === "webdav") void updateWebDavPlaybackInfo(playItem);
               }
             }
-            scheduleNativeQueueSync();
           }
-        },
+        }),
         toggleMute: () => {
           if (audio) {
             audio.muted = !audio.muted;
@@ -1367,17 +1411,20 @@ async function updateWebDavPlaybackInfo(item: PlayData) {
   try {
     const metadata = await window.electron.getWebDavTrackMetadata(item.webDavListId, item.id);
     const cover = metadata.hasCover ? webDavMediaUrl("cover", item.webDavListId, item.id) : undefined;
+    // Search outside Immer so looking up one song does not draft every preceding row.
+    const index = usePlayList.getState().list.findIndex(track => track.id === item.id);
+    if (index === -1) return;
     usePlayList.setState(state => {
-      const queued = state.list.find(track => track.id === item.id);
-      if (queued) {
-        queued.title = metadata.title;
-        queued.ownerName = metadata.artist;
-        queued.cover = cover;
-        if (metadata.duration && metadata.duration > 0) {
-          queued.duration = metadata.duration;
-          if (state.playId === item.id && !(audio.duration > 0)) state.duration = metadata.duration;
-        }
-        queued.isLossless = metadata.lossless;
+      const queued = state.list[index];
+      queued.title = metadata.title;
+      // JSON omits undefined values. Re-adding those keys would replace the entire
+      // hydrated list on the first playback of every track with missing tags.
+      if (queued.ownerName !== metadata.artist) queued.ownerName = metadata.artist;
+      if (queued.cover !== cover) queued.cover = cover;
+      if (queued.isLossless !== metadata.lossless) queued.isLossless = metadata.lossless;
+      if (metadata.duration && metadata.duration > 0) {
+        queued.duration = metadata.duration;
+        if (state.playId === item.id && !(audio.duration > 0)) state.duration = metadata.duration;
       }
     });
     if (usePlayList.getState().playId === item.id) {

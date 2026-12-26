@@ -2,7 +2,6 @@ import { useState } from "react";
 
 import { Button, Modal, ModalBody, ModalContent, ModalFooter, ModalHeader } from "@heroui/react";
 import { RiErrorWarningLine } from "@remixicon/react";
-import { useShallow } from "zustand/shallow";
 
 import { useModalStore } from "@/store/modal";
 
@@ -19,13 +18,15 @@ const colorMap: Record<Exclude<ConfirmModalType, "primary">, string> = {
  * - 支持异步确认：onConfirm 可返回 Promise，期间按钮进入加载态并避免关闭
  */
 const ConfirmModal = () => {
-  const { isConfirmModalOpen, onConfirmModalOpenChange, confirmModalData } = useModalStore(
-    useShallow(state => ({
-      isConfirmModalOpen: state.isConfirmModalOpen,
-      onConfirmModalOpenChange: state.onConfirmModalOpenChange,
-      confirmModalData: state.confirmModalData,
-    })),
-  );
+  const id = useModalStore(state => (state.isConfirmModalOpen ? state.confirmModalId : null));
+  return id === null ? null : <ConfirmDialog key={id} />;
+};
+
+function ConfirmDialog() {
+  const confirmModalData = useModalStore(state => state.confirmModalData);
+  const onOpenChange = useModalStore(state => state.onConfirmModalOpenChange);
+  const [loading, setLoading] = useState(false);
+  if (!confirmModalData) return null;
   const {
     type = "danger",
     title,
@@ -33,16 +34,14 @@ const ConfirmModal = () => {
     onConfirm,
     confirmText = "确认",
     cancelText = "取消",
-  } = confirmModalData || {};
+  } = confirmModalData;
 
-  const [loading, setLoading] = useState(false);
-
-  const handleClose = () => onConfirmModalOpenChange(false);
+  const handleClose = () => onOpenChange(false);
 
   const handleConfirm = async () => {
     try {
       setLoading(true);
-      const result = await onConfirm?.();
+      const result = await onConfirm();
       if (result) {
         handleClose();
       }
@@ -52,14 +51,7 @@ const ConfirmModal = () => {
   };
 
   return (
-    <Modal
-      disableAnimation
-      radius="md"
-      hideCloseButton
-      isOpen={isConfirmModalOpen}
-      onOpenChange={onConfirmModalOpenChange}
-      isDismissable={false}
-    >
+    <Modal disableAnimation radius="md" hideCloseButton isOpen onOpenChange={onOpenChange} isDismissable={false}>
       <ModalContent>
         {() => (
           <>
@@ -85,6 +77,6 @@ const ConfirmModal = () => {
       </ModalContent>
     </Modal>
   );
-};
+}
 
 export default ConfirmModal;

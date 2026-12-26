@@ -1,8 +1,11 @@
-import React, { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef } from "react";
 import { useParams } from "react-router";
 
 import { addToast, useDisclosure } from "@heroui/react";
 import { useRequest } from "ahooks";
+import { delay } from "es-toolkit/promise";
+
+import type { FavFolderInfoResponse } from "@/service/fav-folder-info";
 
 import { CollectionType } from "@/common/constants/collection";
 import { getAllFavMedia } from "@/common/utils/fav";
@@ -10,12 +13,11 @@ import { openBiliVideoLink } from "@/common/utils/url";
 import FavoritesEditModal from "@/components/favorites-edit-modal";
 import ScrollContainer, { type ScrollRefObject } from "@/components/scroll-container";
 import { postFavFolderFav } from "@/service/fav-folder-fav";
-import { getFavFolderInfo } from "@/service/fav-folder-info";
 import { postFavFolderUnfav } from "@/service/fav-folder-unfav";
-import { getFavResourceList, type FavMedia } from "@/service/fav-resource";
 import { postFavResourceBatchDel } from "@/service/fav-resource-batch-del";
 import { postFavResourceClean } from "@/service/fav-resource-clean";
-import { useFavFolderItemsStore } from "@/store/fav-folder-items";
+import { apiRequest } from "@/service/request";
+import { useFavFolderItems, type FavFolderItem } from "@/store/fav-folder-items";
 import { useFavoritesStore } from "@/store/favorite";
 import { useModalStore } from "@/store/modal";
 import { useMusicFavStore } from "@/store/music-fav";
@@ -30,7 +32,11 @@ import FavoriteList from "./list";
 
 /** 收藏夹详情 TODO:加上创建的视频合集 */
 const Favorites = () => {
-  const { id: favFolderId } = useParams();
+  const { id = "" } = useParams();
+  return <FavoriteFolder key={id} favFolderId={id} />;
+};
+
+const FavoriteFolder = ({ favFolderId }: { favFolderId: string }) => {
   const user = useUser(state => state.user);
   const addCollectedFavorite = useFavoritesStore(state => state.addCollectedFavorite);
   const rmCollectedFavorite = useFavoritesStore(state => state.rmCollectedFavorite);
@@ -39,18 +45,30 @@ const Favorites = () => {
   const playList = usePlayList(state => state.playList);
   const addToPlayList = usePlayList(state => state.addList);
 
-  const items = useFavFolderItemsStore(state => state.items);
-  const setItems = useFavFolderItemsStore(state => state.setItems);
-  const appendItems = useFavFolderItemsStore(state => state.appendItems);
-  const removeItem = useFavFolderItemsStore(state => state.removeItem);
-  const clearItems = useFavFolderItemsStore(state => state.clearItems);
+  const {
+    items,
+    order,
+    hasMore,
+    loading: listLoading,
+    loadMore: handleLoadMore,
+    removeItem: handleRemoveItem,
+    changeOrder: handleOrderChange,
+    search: handleKeywordSearch,
+    reload,
+  } = useFavFolderItems(favFolderId);
 
-  const [keyword, setKeyword] = useState<string>("");
-  const [order, setOrder] = useState("mtime");
-  const [hasMore, setHasMore] = useState(false);
-  const [listLoading, setListLoading] = useState(false);
+  const lifetime = useRef<AbortController | null>(null);
+  const allMedia = useRef<ReturnType<typeof getAllFavMedia> | null>(null);
+  useEffect(() => {
+    const controller = new AbortController();
+    lifetime.current = controller;
+    return () => {
+      controller.abort();
+      lifetime.current = null;
+      allMedia.current = null;
+    };
+  }, []);
 
-  const pageRef = useRef(1);
   const scrollRef = useRef<ScrollRefObject>(null);
 
   const { isOpen: isEditOpen, onOpen: onEditOpen, onOpenChange: onEditChange } = useDisclosure();
@@ -58,19 +76,20 @@ const Favorites = () => {
   const {
     loading,
     data: favInfo,
-    refreshAsync: refreshInfo,
+    refresh: refreshInfo,
     mutate: mutateInfo,
   } = useRequest(
     async () => {
-      const res = await getFavFolderInfo({
-        media_id: String(favFolderId ?? ""),
+      const signal = lifetime.current?.signal;
+      if (!signal) return;
+      const res = await apiRequest.get<FavFolderInfoResponse>("/x/v3/fav/folder/info", {
+        params: { media_id: favFolderId },
+        signal,
       });
-
-      return res?.data;
+      if (!signal.aborted) return res?.data;
     },
     {
       ready: Boolean(favFolderId),
-      refreshDeps: [favFolderId],
       onSuccess: newData => {
         if (newData?.id) {
           useFavoritesStore.getState().modifyCreatedFavorite({
@@ -85,177 +104,58 @@ const Favorites = () => {
 
   const isFavorite = favInfo?.fav_state === 1;
 
-  const fetchPageData = useCallback(
-    async (
-      targetPage: number,
-      keywordValue: string,
-      orderValue: string,
-    ): Promise<{ medias: FavMedia[]; hasMore: boolean } | null> => {
-      if (!favFolderId) {
-        return null;
-      }
-
-      const res = await getFavResourceList({
-        media_id: favFolderId,
-        ps: 20,
-        pn: targetPage,
-        platform: "web",
-        keyword: keywordValue || undefined,
-        order: orderValue,
-        tid: 0,
-        type: 0,
-      });
-
-      if (!res?.data) {
-        return null;
-      }
-
-      return {
-        medias: res.data.medias ?? [],
-        hasMore: res.data.has_more ?? false,
-      };
+  const refreshAfter = useCallback(
+    async (ms: number) => {
+      const signal = lifetime.current?.signal;
+      if (!signal) return;
+      await delay(ms, { signal }).catch(() => undefined);
+      if (!signal.aborted) refreshInfo();
     },
-    [favFolderId],
+    [refreshInfo],
   );
 
-  const loadPage = useCallback(
-    async (targetPage: number, keywordValue = keyword, orderValue = order) => {
-      setListLoading(true);
-      try {
-        const pageData = await fetchPageData(targetPage, keywordValue, orderValue);
-        if (!pageData) {
-          setHasMore(false);
-          return;
-        }
-
-        setHasMore(pageData.hasMore);
-        if (targetPage === 1) {
-          setItems(pageData.medias);
-        } else {
-          appendItems(pageData.medias);
-        }
-      } catch (error) {
-        addToast({
-          title: error instanceof Error ? error.message : "获取收藏夹内容失败",
-          color: "danger",
-        });
-        setHasMore(false);
-      } finally {
-        setListLoading(false);
-      }
-    },
-    [appendItems, fetchPageData, keyword, order, setItems],
-  );
-
-  // 初次或收藏夹变化时加载数据
-  useEffect(() => {
-    const defaultKeyword = "";
-    const defaultOrder = "mtime";
-    pageRef.current = 1;
-    setKeyword(defaultKeyword);
-    setOrder(defaultOrder);
-    clearItems();
-    void loadPage(1, defaultKeyword, defaultOrder);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [clearItems, favFolderId]);
-
-  const handleLoadMore = useCallback(() => {
-    if (!listLoading && hasMore) {
-      pageRef.current += 1;
-      loadPage(pageRef.current);
-    }
-  }, [listLoading, hasMore, loadPage]);
-
-  const handleRemoveItem = useCallback(
-    (id: number) => {
-      removeItem(id);
-    },
-    [removeItem],
-  );
-
-  const handleOrderChange = useCallback(
-    (order: string) => {
-      setOrder(order);
-      pageRef.current = 1;
-      loadPage(1, keyword, order);
-    },
-    [keyword, loadPage],
-  );
-
-  const handleKeywordSearch = useCallback(
-    (keyword?: string) => {
-      const normalized = keyword || "";
-      setKeyword(normalized);
-      pageRef.current = 1;
-      loadPage(1, normalized, order);
-    },
-    [loadPage, order],
-  );
-
-  const handleItemPress = useCallback((item: FavMedia) => {
+  const handleItemPress = useCallback((item: FavFolderItem) => {
     usePlayList.getState().play({
       type: item.type === 2 ? "mv" : "audio",
       bvid: item.type === 2 ? item.bvid : undefined,
       sid: item.type === 12 ? item.id : undefined,
       title: item.title,
       cover: item.cover,
-      playCount: item.cnt_info?.play,
-      ownerName: item.upper?.name,
-      ownerMid: item.upper?.mid,
+      playCount: item.playCount,
+      ownerName: item.ownerName,
+      ownerMid: item.ownerMid,
     });
   }, []);
 
-  const onPlayAll = async () => {
+  const handleAllMedia = async (action: "play" | "add") => {
     if (!favFolderId) {
       addToast({ title: "收藏夹 ID 无效", color: "danger" });
       return;
     }
-
-    const totalCount = favInfo?.media_count ?? 0;
-    if (!totalCount) {
+    if (!favInfo?.media_count) {
       addToast({ title: "收藏夹为空", color: "warning" });
       return;
     }
 
+    const signal = lifetime.current?.signal;
+    if (!signal) return;
     try {
-      const allMedias = await getAllFavMedia({
-        id: favFolderId,
-      });
-
-      if (allMedias.length) {
-        playList(allMedias);
-      } else {
+      // Share only the in-progress read for this folder. Each action still runs independently.
+      const request = (allMedia.current ??= getAllFavMedia({ id: favFolderId, signal }).finally(() => {
+        if (!signal.aborted) allMedia.current = null;
+      }));
+      const medias = await request;
+      if (signal.aborted) return;
+      if (!medias.length) {
         addToast({ title: "无法获取收藏夹全部歌曲", color: "danger" });
+      } else if (action === "play") {
+        playList(medias);
+      } else {
+        addToPlayList(medias);
+        addToast({ title: `已添加 ${medias.length} 首到播放列表`, color: "success" });
       }
     } catch {
-      addToast({ title: "获取收藏夹全部歌曲失败", color: "danger" });
-    }
-  };
-  const addAllMedia = async () => {
-    if (!favFolderId) {
-      addToast({ title: "收藏夹 ID 无效", color: "danger" });
-      return;
-    }
-
-    const totalCount = favInfo?.media_count ?? 0;
-    if (!totalCount) {
-      addToast({ title: "收藏夹为空", color: "warning" });
-      return;
-    }
-
-    try {
-      const allMedias = await getAllFavMedia({
-        id: favFolderId,
-      });
-
-      if (allMedias.length) {
-        addToPlayList(allMedias);
-        addToast({ title: `已添加 ${allMedias.length} 首到播放列表`, color: "success" });
-      } else {
-        addToast({ title: "无法获取收藏夹全部歌曲", color: "danger" });
-      }
-    } catch {
-      addToast({ title: "获取收藏夹全部歌曲失败", color: "danger" });
+      if (!signal.aborted) addToast({ title: "获取收藏夹全部歌曲失败", color: "danger" });
     }
   };
 
@@ -269,12 +169,7 @@ const Favorites = () => {
 
       if (res.code === 0) {
         rmCollectedFavorite(Number(favFolderId));
-        await new Promise(resolve =>
-          setTimeout(() => {
-            refreshInfo();
-            resolve(null);
-          }, 500),
-        );
+        await refreshAfter(500);
       }
     } else {
       // 收藏
@@ -291,12 +186,7 @@ const Favorites = () => {
           type: CollectionType.Favorite,
           mid: favInfo?.upper?.mid,
         });
-        await new Promise(resolve =>
-          setTimeout(() => {
-            refreshInfo();
-            resolve(null);
-          }, 500),
-        );
+        await refreshAfter(500);
       }
     }
   };
@@ -306,15 +196,15 @@ const Favorites = () => {
       media_id: Number(favFolderId),
     });
 
-    if (res.code === 0) {
-      await loadPage(1);
+    if (res.code === 0 && lifetime.current) {
+      await reload();
     }
   };
 
   const isCreatedBySelf = Boolean(favInfo?.upper) && Boolean(user?.mid) && user?.mid === favInfo?.upper?.mid;
 
   const handleMenuAction = useCallback(
-    async (key: string, item: FavMedia) => {
+    async (key: string, item: FavFolderItem) => {
       switch (key) {
         case "favorite":
           useModalStore.getState().onOpenFavSelectModal({
@@ -356,12 +246,7 @@ const Favorites = () => {
                   await useMusicFavStore.getState().refreshIsFav();
                 }
 
-                await new Promise(resolve =>
-                  setTimeout(() => {
-                    refreshInfo();
-                    resolve(null);
-                  }, 1000),
-                );
+                await refreshAfter(1000);
               } else {
                 addToast({ title: res.message, color: "danger" });
               }
@@ -377,9 +262,9 @@ const Favorites = () => {
             cover: item.cover,
             bvid: item.bvid,
             sid: item.id,
-            playCount: item.cnt_info?.play,
-            ownerName: item.upper?.name,
-            ownerMid: item.upper?.mid,
+            playCount: item.playCount,
+            ownerName: item.ownerName,
+            ownerMid: item.ownerMid,
           });
           break;
         case "add-to-playlist":
@@ -390,9 +275,9 @@ const Favorites = () => {
               cover: item.cover,
               bvid: item.bvid,
               sid: item.id,
-              playCount: item.cnt_info?.play,
-              ownerName: item.upper?.name,
-              ownerMid: item.upper?.mid,
+              playCount: item.playCount,
+              ownerName: item.ownerName,
+              ownerMid: item.ownerMid,
             },
           ]);
           break;
@@ -432,7 +317,7 @@ const Favorites = () => {
           break;
       }
     },
-    [favFolderId, isCreatedBySelf, handleRemoveItem, refreshInfo],
+    [favFolderId, isCreatedBySelf, handleRemoveItem, refreshAfter],
   );
 
   return (
@@ -464,8 +349,8 @@ const Favorites = () => {
         isFavorite={isFavorite}
         isCreatedBySelf={isCreatedBySelf}
         onToggleFavorite={toggleFavorite}
-        onPlayAll={onPlayAll}
-        onAddToPlayList={addAllMedia}
+        onPlayAll={() => handleAllMedia("play")}
+        onAddToPlayList={() => handleAllMedia("add")}
         onClearInvalid={clearInvalid}
       />
 

@@ -1,6 +1,8 @@
 use std::collections::HashMap;
 use std::io::Cursor;
 
+use axum::body::Bytes;
+use lofty::config::ParseOptions;
 use lofty::file::{AudioFile, TaggedFileExt};
 use lofty::probe::Probe;
 use lofty::tag::{Accessor, ItemKey};
@@ -63,7 +65,16 @@ pub struct StoredTrack {
     pub metadata_parsed: bool,
 }
 
-#[derive(Debug, Clone, Default)]
+pub type Cover = (String, Bytes);
+
+#[derive(Clone, Copy, PartialEq)]
+pub enum TagPurpose {
+    Metadata,
+    Cover,
+    Lyrics,
+}
+
+#[derive(Debug, Default)]
 pub struct ParsedAudioTags {
     pub title: Option<String>,
     pub artist: Option<String>,
@@ -73,7 +84,7 @@ pub struct ParsedAudioTags {
     pub disc: Option<u32>,
     pub track: Option<u32>,
     pub lossless: Option<bool>,
-    pub cover: Option<(String, Vec<u8>)>,
+    pub cover: Option<Cover>,
     pub lyrics: Option<String>,
 }
 
@@ -184,11 +195,11 @@ pub fn find_sidecars(entries: &[WebDavEntry]) -> HashMap<String, (Option<String>
     out
 }
 
-pub fn parse_tags_from_bytes(bytes: &[u8], format_hint: &str) -> ParsedAudioTags {
-    parse_tags_from_bytes_checked(bytes, format_hint).0
-}
-
-fn parse_tags_from_bytes_checked(bytes: &[u8], format_hint: &str) -> (ParsedAudioTags, bool) {
+pub(crate) fn parse_tags_from_bytes(
+    bytes: &[u8],
+    format_hint: &str,
+    purpose: TagPurpose,
+) -> (ParsedAudioTags, bool) {
     let mut result = ParsedAudioTags::default();
     let is_lossless_ext = matches!(format_hint, "flac" | "wav" | "aiff" | "aif");
     if is_lossless_ext {
@@ -199,7 +210,8 @@ fn parse_tags_from_bytes_checked(bytes: &[u8], format_hint: &str) -> (ParsedAudi
     let Ok(probe) = Probe::new(cursor).guess_file_type() else {
         return (result, false);
     };
-    let Ok(tagged) = probe.read() else {
+    let options = ParseOptions::new().read_cover_art(purpose != TagPurpose::Lyrics);
+    let Ok(tagged) = probe.options(options).read() else {
         return (result, false);
     };
 
@@ -209,34 +221,37 @@ fn parse_tags_from_bytes_checked(bytes: &[u8], format_hint: &str) -> (ParsedAudi
     }
 
     if let Some(tag) = tagged.primary_tag().or_else(|| tagged.first_tag()) {
-        result.title = tag
-            .title()
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty());
-        result.artist = tag
-            .artist()
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty());
-        result.album = tag
-            .album()
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty());
-        result.year = tag.year();
-        result.disc = tag.disk();
-        result.track = tag.track();
-
-        if let Some(lyric) = tag.get_string(&ItemKey::Lyrics) {
-            let trimmed = lyric.trim();
-            if !trimmed.is_empty() {
-                let truncated: String = trimmed.chars().take(MAX_LYRIC_LENGTH).collect();
-                result.lyrics = Some(truncated);
-            }
+        if purpose == TagPurpose::Lyrics {
+            result.lyrics = tag
+                .get_string(&ItemKey::Lyrics)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|s| s.chars().take(MAX_LYRIC_LENGTH).collect());
+        }
+        if purpose == TagPurpose::Metadata {
+            result.title = tag
+                .title()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+            result.artist = tag
+                .artist()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+            result.album = tag
+                .album()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+            result.year = tag.year();
+            result.disc = tag.disk();
+            result.track = tag.track();
         }
     }
 
-    if let Some(pic) = crate::artwork::front_cover(&tagged) {
-        let mime = pic.mime_type().map_or("image/jpeg", |m| m.as_str());
-        result.cover = Some((mime.to_string(), pic.data().to_vec()));
+    if purpose != TagPurpose::Lyrics {
+        if let Some(pic) = crate::artwork::front_cover(&tagged) {
+            let mime = pic.mime_type().map_or("image/jpeg", |m| m.as_str());
+            result.cover = Some((mime.to_string(), Bytes::copy_from_slice(pic.data())));
+        }
     }
     (result, true)
 }
@@ -265,6 +280,7 @@ async fn fetch_probe_bytes(
 pub async fn read_remote_audio_tags(
     client: &WebDavClient,
     track: &StoredTrack,
+    purpose: TagPurpose,
 ) -> Result<ParsedAudioTags, String> {
     let initial_len = track
         .size
@@ -273,7 +289,7 @@ pub async fn read_remote_audio_tags(
         })
         .max(1);
     let first_bytes = fetch_probe_bytes(client, &track.path, initial_len).await?;
-    let (first_parsed, parsed_ok) = parse_tags_from_bytes_checked(&first_bytes, &track.format);
+    let (first_parsed, parsed_ok) = parse_tags_from_bytes(&first_bytes, &track.format, purpose);
     let reached_eof = track.size.is_some_and(|s| (first_bytes.len() as u64) >= s)
         || first_bytes.len() < initial_len;
     let suspicious_mp3_duration =
@@ -289,14 +305,12 @@ pub async fn read_remote_audio_tags(
     if fallback_len <= first_bytes.len() {
         return Ok(first_parsed);
     }
+    drop((first_bytes, first_parsed));
     let full_bytes = fetch_probe_bytes(client, &track.path, fallback_len).await?;
-    Ok(parse_tags_from_bytes(&full_bytes, &track.format))
+    Ok(parse_tags_from_bytes(&full_bytes, &track.format, purpose).0)
 }
 
-pub async fn read_cover_file(
-    client: &WebDavClient,
-    path: &str,
-) -> Result<Option<(String, Vec<u8>)>, String> {
+pub async fn read_cover_file(client: &WebDavClient, path: &str) -> Result<Option<Cover>, String> {
     let ext = path.rsplit('.').next().unwrap_or("");
     let Some(mime) = image_mime_for_ext(ext) else {
         return Ok(None);
@@ -309,7 +323,7 @@ pub async fn read_cover_file(
     if bytes.is_empty() {
         Ok(None)
     } else {
-        Ok(Some((mime.to_string(), bytes)))
+        Ok(Some((mime.to_string(), bytes.into())))
     }
 }
 

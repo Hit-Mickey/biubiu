@@ -111,7 +111,12 @@ async fn handle_webdav_cover(
             .unwrap();
     }
 
-    match state.webdav.get_track_cover(&list_id, &track_id).await {
+    let edge = query.get("edge").and_then(|value| value.parse().ok());
+    match state
+        .webdav
+        .get_track_cover(&list_id, &track_id, edge)
+        .await
+    {
         Ok(Some((mime, bytes))) => Response::builder()
             .status(StatusCode::OK)
             .header("Content-Type", mime)

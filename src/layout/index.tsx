@@ -34,9 +34,13 @@ const PlaybackLinesPanel = lazy(() => import("@/components/playback-lines-button
 const ReleaseNoteModal = lazy(() => import("@/components/release-note-modal"));
 const VideoPagesDownloadSelectModal = lazy(() => import("@/components/video-pages-download-select-modal"));
 
+// Leave room for both the sliding panel and HeroUI's fading backdrop.
+const overlayExitMs = 350;
 const phoneQuery = android ? window.matchMedia?.("(max-width: 767px), (max-height: 520px)") : undefined;
 
 function PlayerOverlays() {
+  const favoritesId = useModalStore(state => state.favSelectModalId);
+  const downloadId = useModalStore(state => state.videoPageDownloadModalId);
   const [favorites, downloads, release, playlist, fullScreen, playbackLines] = useModalStore(
     useShallow(state => [
       state.isFavSelectModalOpen,
@@ -57,20 +61,20 @@ function PlayerOverlays() {
 
   return (
     <>
-      <LoadOnOpen isOpen={favorites}>
-        <FavoritesSelectModal />
+      <LoadOnOpen isOpen={favorites} unmountAfterMs={0}>
+        <FavoritesSelectModal key={favoritesId} />
       </LoadOnOpen>
       <ConfirmModal />
-      <LoadOnOpen isOpen={downloads}>
-        <VideoPagesDownloadSelectModal />
+      <LoadOnOpen isOpen={downloads} unmountAfterMs={overlayExitMs}>
+        <VideoPagesDownloadSelectModal key={downloadId} />
       </LoadOnOpen>
       <LoadOnOpen isOpen={release}>
         <ReleaseNoteModal />
       </LoadOnOpen>
-      <LoadOnOpen isOpen={playlist}>
+      <LoadOnOpen isOpen={playlist} unmountAfterMs={android ? overlayExitMs : 0}>
         <PlayListDrawer />
       </LoadOnOpen>
-      <LoadOnOpen isOpen={fullScreen}>
+      <LoadOnOpen isOpen={fullScreen} unmountAfterMs={overlayExitMs}>
         <FullScreenPlayer lyrics={lyrics} />
       </LoadOnOpen>
       {playbackLines && (

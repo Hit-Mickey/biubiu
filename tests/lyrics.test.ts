@@ -49,11 +49,28 @@ describe("lyric timeline", () => {
     ]);
     expect(lastStarted(lines[1].words!, 5199)).toBe(-1);
     expect(lastStarted(lines[1].words!, 5650)).toBe(1);
-    expect(activeLineAt(lines, 6100)).toBe(-1);
+    expect(activeLineAt(lines, 6100)).toBe(1);
     expect(activeLineAt(lines, 7500)).toBe(2);
-    expect(activeLineAt(lines, 9000)).toBe(-1);
+    expect(activeLineAt(lines, 9000)).toBe(2);
     expect(activeLineAt(lines, 5300)).toBe(1);
     expect(lines[0].words).toBeUndefined();
+  });
+  it("holds complete lines through rests, explicit end markers and the outro, including after seeking", () => {
+    const text = {
+      lyrics: "[00:01]原<00:01.50>文<00:02>\n[00:03]\n[5000,1000](5000,900,0)结尾",
+      tLyrics: "[00:01]first\n[00:05]last",
+      romaLyrics: "[00:01]yuan wen\n[00:05]jie wei",
+    };
+    const full = parseLyrics(text);
+    const floating = parseLyrics(text, { includeWords: false });
+    expect(floating.lines).toEqual(full.lines.map(line => ({ ...line, words: undefined })));
+    expect(full.lines[0].words).toHaveLength(2);
+    expect(floating.lines.map(line => line.end)).toEqual([2000, 6000]);
+    expect(activeLineAt([], 0)).toBe(-1);
+    for (const { lines } of [full, floating]) {
+      const times = [-200, 1000, 2000, 3000, 4999, 5000, 6000, 30000, 2400];
+      expect(times.map(ms => activeLineAt(lines, ms))).toEqual([0, 0, 0, 0, 0, 1, 1, 1, 0]);
+    }
   });
   it("preserves punctuation, inter-word spaces and absolute YRC durations", () => {
     const { lines } = parseLyrics({

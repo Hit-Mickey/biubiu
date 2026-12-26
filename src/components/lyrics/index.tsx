@@ -1,6 +1,17 @@
-import { lazy, Suspense, useLayoutEffect, useMemo, useRef, useState, type ComponentProps, type ReactNode } from "react";
+import {
+  lazy,
+  Suspense,
+  useCallback,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  type ComponentProps,
+  type ReactNode,
+} from "react";
 
 import { RiTBoxLine } from "@remixicon/react";
+import { defaultRangeExtractor, useVirtualizer, type Range } from "@tanstack/react-virtual";
 import clsx from "classnames";
 
 import type { PlayData } from "@/store/play-list";
@@ -92,14 +103,60 @@ export default function Lyrics({
   }, [sheet.plain, sheet.plainTranslation, split]);
   // Zustand only notifies React when the selected line changes, not on each timeupdate/word.
   const activeIndex = usePlayProgress(s => activeLineAt(sheet.lines, s.currentTime * 1000 + offset));
+  // A long subtitle track can contain thousands of lines. Keep the current
+  // one mounted even while the user scrolls away or seeks to another verse.
+  const virtual = lines.length > 256;
+  const [padding, setPadding] = useState(0);
+  const rangeExtractor = useCallback(
+    (range: Range) => {
+      const indices = defaultRangeExtractor(range);
+      if (activeIndex < indices[0]) indices.unshift(activeIndex);
+      else if (activeIndex > indices[indices.length - 1]) indices.push(activeIndex);
+      return indices;
+    },
+    [activeIndex],
+  );
+  const estimateSize = (index: number) => {
+    const line = lines[index];
+    const count = 1 + Number(split && !!line.translation) + Number(!!line.romanization);
+    return 16 + count * fontSize * (mobile ? 0.75 : 1) * 1.375 + (count - 1) * 4;
+  };
+  const virtualizer = useVirtualizer({
+    enabled: virtual,
+    count: virtual ? lines.length : 0,
+    getScrollElement: () => wrapperRef.current,
+    estimateSize,
+    paddingStart: padding,
+    paddingEnd: padding,
+    gap: 8,
+    overscan: 8,
+    rangeExtractor,
+  });
+  useLayoutEffect(() => {
+    if (virtual) virtualizer.measure();
+  }, [virtualizer, virtual, lines, fontSize, mobile]);
+  const visible = virtualizer.getVirtualItems();
+  const visibleRows = virtual
+    ? visible.length
+      ? visible
+      : [{ index: activeIndex, start: padding + activeIndex * estimateSize(activeIndex) }]
+    : undefined;
 
   useLayoutEffect(() => {
     const wrapper = wrapperRef.current;
     const rows = rowsRef.current;
-    const row = rows?.children[activeIndex] as HTMLElement | undefined;
+    const row = rows?.querySelector<HTMLElement>("[data-current-line]");
     if (!wrapper || !rows || !row) return;
     const center = () => {
-      rows.style.paddingBlock = `${Math.max(0, (wrapper.clientHeight - row.clientHeight) / 2)}px`;
+      if (virtual) {
+        const half = Math.ceil(wrapper.clientHeight / 2);
+        if (half !== padding) {
+          setPadding(half);
+          return;
+        }
+      } else {
+        rows.style.paddingBlock = `${Math.max(0, (wrapper.clientHeight - row.clientHeight) / 2)}px`;
+      }
       wrapper.scrollTo({
         top: Math.max(0, row.offsetTop - (wrapper.clientHeight - row.clientHeight) / 2),
         behavior: "smooth",
@@ -110,10 +167,10 @@ export default function Lyrics({
     observer.observe(wrapper);
     observer.observe(row);
     return () => observer.disconnect();
-  }, [activeIndex, lines, fontSize]);
+  }, [activeIndex, lines, fontSize, padding, virtual]);
 
   useLayoutEffect(() => {
-    const row = rowsRef.current?.children[activeIndex] as HTMLElement | undefined;
+    const row = rowsRef.current?.querySelector<HTMLElement>("[data-current-line]");
     const line = lines[activeIndex];
     if (!row || !line) return;
     const scroller = observeLyricScroll(row);
@@ -146,12 +203,23 @@ export default function Lyrics({
           style={{ WebkitMaskImage: mask, maskImage: mask }}
         >
           {sheet.lines.length ? (
-            <div ref={rowsRef} className="space-y-2">
-              {lines.map((line, index) => {
+            <div
+              ref={rowsRef}
+              key={virtual ? "virtual" : "all"}
+              className={virtual ? "relative" : "space-y-2"}
+              style={virtual ? { height: virtualizer.getTotalSize() } : undefined}
+            >
+              {(visibleRows ?? lines).map((_, position) => {
+                const item = visibleRows?.[position];
+                const index = item?.index ?? position;
+                const line = lines[index];
                 const active = index === activeIndex;
                 return (
                   <div
                     key={`${line.time}-${index}`}
+                    ref={virtual ? virtualizer.measureElement : undefined}
+                    data-index={virtual ? index : undefined}
+                    data-current-line={active ? "" : undefined}
                     className={clsx(
                       "w-full transform-none py-2 ease-out",
                       mobile
@@ -161,6 +229,11 @@ export default function Lyrics({
                       active ? "font-extrabold opacity-100" : "font-normal opacity-60",
                     )}
                     style={{
+                      ...(item && {
+                        position: "absolute",
+                        top: item.start,
+                        transitionProperty: mobile ? "opacity" : "font-size, font-weight, opacity",
+                      }),
                       fontSize: mobile ? fontSize * (active ? 0.9 : 0.75) : active ? fontSize * 1.5 : fontSize,
                       transform: "none",
                     }}

@@ -34,9 +34,15 @@ body,
 .lyrics {
   -webkit-app-region: drag;
   box-sizing: border-box;
+  flex-shrink: 0;
   width: 100%;
   min-width: 0;
   padding-inline: 28px;
+}
+
+.lyrics .lyric-strip {
+  min-width: 0;
+  margin-inline: auto;
 }
 
 .toolbar {

@@ -1,9 +1,11 @@
 use std::collections::HashMap;
+use std::future::Future;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use futures_util::StreamExt;
+use futures_util::{stream::FuturesUnordered, StreamExt};
 use parking_lot::{Mutex, RwLock};
 use reqwest::header::{ORIGIN, RANGE, REFERER, USER_AGENT};
 use serde::{Deserialize, Serialize};
@@ -16,9 +18,13 @@ use tokio_util::sync::CancellationToken;
 use crate::bili_http::{BiliHttpClient, BILI_ORIGIN, BILI_REFERER, USER_AGENT_STR};
 use crate::storage::StorageManager;
 
+#[cfg(test)]
+mod tests;
+
 const CHUNK_SIZE: u64 = 10 * 1024 * 1024;
 const MAX_CONCURRENT_TASKS: usize = 3;
 const MAX_CONCURRENT_CHUNKS: usize = 4;
+const DOWNLOAD_PROGRESS_INTERVAL: Duration = Duration::from_millis(300);
 const AUDIO_QUALITY_SORT: [u64; 8] = [30257, 30216, 30259, 30260, 30232, 30280, 30250, 30251];
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -122,7 +128,7 @@ struct FullMediaDownloadTask {
     pub merge_progress: u32,
     #[serde(default)]
     pub convert_progress: u32,
-    #[serde(default = "default_status")]
+    #[serde(default = "default_status", serialize_with = "save_status")]
     pub status: String,
     pub file_name: Option<String>,
     pub temp_dir: Option<String>,
@@ -136,6 +142,19 @@ struct FullMediaDownloadTask {
 }
 
 impl FullMediaDownloadTask {
+    fn release_completed_data(&mut self) {
+        if self.status != "completed" {
+            return;
+        }
+        // Keep the output location, media identifiers and quality fields for history.
+        self.chunks = Vec::new();
+        self.audio_url = None;
+        self.video_url = None;
+        self.audio_temp_path = None;
+        self.video_temp_path = None;
+        self.temp_dir = None;
+    }
+
     fn to_public(&self) -> MediaDownloadTask {
         MediaDownloadTask {
             id: self.id.clone(),
@@ -201,6 +220,27 @@ fn default_status() -> String {
     "waiting".to_string()
 }
 
+// Only the private resume records use this serializer. UI events use the
+// live status from MediaDownloadTask, including during a snapshot.
+fn save_status<S: serde::Serializer>(status: &str, serializer: S) -> Result<S::Ok, S::Error> {
+    serializer.serialize_str(restored_status(status))
+}
+
+struct OrderedTasks<'a> {
+    order: &'a [String],
+    tasks: &'a HashMap<String, FullMediaDownloadTask>,
+}
+
+impl Serialize for OrderedTasks<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_map(
+            self.order
+                .iter()
+                .filter_map(|id| self.tasks.get_key_value(id)),
+        )
+    }
+}
+
 pub struct DownloadManager {
     storage: Arc<StorageManager>,
     http: Arc<BiliHttpClient>,
@@ -243,30 +283,23 @@ impl DownloadManager {
     }
 
     fn load_persisted_tasks(&self) {
-        let Ok(Some(raw)) = self.storage.read_json("media-downloads") else {
-            return;
-        };
-        let Some(root) = raw.as_object() else {
+        let Ok(Some(Value::Object(mut root))) = self.storage.read_json("media-downloads") else {
             return;
         };
 
-        let mut loaded: Vec<FullMediaDownloadTask> = Vec::new();
-        if let Some(nested) = root.get("downloads").and_then(|v| v.as_object()) {
-            for value in nested.values() {
-                if let Ok(mut task) = serde_json::from_value::<FullMediaDownloadTask>(value.clone())
-                {
-                    normalize_restored_status(&mut task);
-                    loaded.push(task);
-                }
-            }
-        }
-        for (key, value) in root {
-            if key.starts_with("downloads.") {
-                if let Ok(mut task) = serde_json::from_value::<FullMediaDownloadTask>(value.clone())
-                {
-                    normalize_restored_status(&mut task);
-                    loaded.push(task);
-                }
+        let nested = match root.remove("downloads") {
+            Some(Value::Object(downloads)) => downloads,
+            _ => serde_json::Map::new(),
+        };
+        let legacy = root
+            .into_iter()
+            .filter(|(key, _)| key.starts_with("downloads."));
+        let mut loaded = Vec::new();
+        for (_, value) in nested.into_iter().chain(legacy) {
+            if let Ok(mut task) = serde_json::from_value::<FullMediaDownloadTask>(value) {
+                task.status = restored_status(&task.status).to_owned();
+                task.release_completed_data();
+                loaded.push(task);
             }
         }
 
@@ -385,7 +418,6 @@ impl DownloadManager {
         if let Some(cancel) = self.cancels.lock().remove(id) {
             cancel.cancel();
         }
-        let mut updated = None;
         if let Some(task) = self.tasks.write().get_mut(id) {
             match task.status.as_str() {
                 "downloading" | "waiting" => task.status = "downloadPaused".to_string(),
@@ -393,11 +425,10 @@ impl DownloadManager {
                 "converting" => task.status = "convertPaused".to_string(),
                 _ => {}
             }
-            updated = Some(task.to_public());
+        } else {
+            return;
         }
-        if let Some(item) = updated {
-            self.broadcast_update(vec![item], true);
-        }
+        self.broadcast_update(id, true);
     }
 
     pub fn resume_task(self: &Arc<Self>, id: &str) {
@@ -478,20 +509,20 @@ impl DownloadManager {
     }
 
     fn save_tasks_snapshot(&self) {
-        let order = self.order.read();
-        let tasks = self.tasks.read();
-        let mut downloads_map = serde_json::Map::new();
-        for id in order.iter() {
-            if let Some(task) = tasks.get(id) {
-                let mut saved = task.clone();
-                normalize_restored_status(&mut saved);
-                if let Ok(val) = serde_json::to_value(saved) {
-                    downloads_map.insert(id.clone(), val);
-                }
-            }
+        #[derive(Serialize)]
+        struct Snapshot<'a> {
+            downloads: OrderedTasks<'a>,
         }
-        let root = serde_json::json!({ "downloads": downloads_map });
-        let _ = self.storage.write_json("media-downloads", &root);
+        let _ = self.storage.write_json_snapshot("media-downloads", || {
+            let order = self.order.read();
+            let tasks = self.tasks.read();
+            serde_json::to_vec_pretty(&Snapshot {
+                downloads: OrderedTasks {
+                    order: &order,
+                    tasks: &tasks,
+                },
+            })
+        });
     }
 
     fn broadcast_full(&self) {
@@ -505,10 +536,7 @@ impl DownloadManager {
         let _ = app.emit("download://sync", payload);
     }
 
-    fn broadcast_update(&self, items: Vec<MediaDownloadTask>, force: bool) {
-        if items.is_empty() {
-            return;
-        }
+    fn broadcast_update(&self, id: &str, force: bool) {
         {
             let mut last = self.last_broadcast.lock();
             if !force && last.elapsed() < Duration::from_millis(250) {
@@ -516,12 +544,24 @@ impl DownloadManager {
             }
             *last = Instant::now();
         }
+        self.emit_update(id);
+    }
+
+    fn emit_update(&self, id: &str) {
         let Some(app) = self.app_handle.read().clone() else {
+            return;
+        };
+        let Some(item) = self
+            .tasks
+            .read()
+            .get(id)
+            .map(FullMediaDownloadTask::to_public)
+        else {
             return;
         };
         let payload = BroadcastPayload {
             payload_type: "update",
-            data: items,
+            data: vec![item],
         };
         let _ = app.emit("download://sync", payload);
     }
@@ -545,25 +585,29 @@ impl DownloadManager {
                 return;
             }
 
-            let res = mgr.run_task(&id, is_resume, &token).await;
-            mgr.cancels.lock().remove(&id);
-
-            if let Err(err) = res {
-                if !token.is_cancelled() {
-                    let mut updated = None;
-                    if let Some(task) = mgr.tasks.write().get_mut(&id) {
-                        if !matches!(
+            if let Err(err) = mgr.run_task(&id, is_resume, &token).await {
+                let mut updated = false;
+                if let Some(task) = mgr.tasks.write().get_mut(&id) {
+                    if !token.is_cancelled()
+                        && !matches!(
                             task.status.as_str(),
                             "downloadPaused" | "mergePaused" | "convertPaused"
-                        ) {
-                            task.status = "failed".to_string();
-                            task.error = Some(err);
-                            updated = Some(task.to_public());
-                        }
+                        )
+                    {
+                        task.status = "failed".to_string();
+                        task.error = Some(err);
+                        updated = true;
                     }
-                    if let Some(item) = updated {
-                        mgr.broadcast_update(vec![item], true);
-                    }
+                }
+                if updated {
+                    mgr.broadcast_update(&id, true);
+                }
+            }
+            {
+                // A pause followed by a quick resume may already have installed a new token.
+                let mut cancels = mgr.cancels.lock();
+                if !token.is_cancelled() {
+                    cancels.remove(&id);
                 }
             }
             mgr.save_tasks_snapshot();
@@ -594,7 +638,7 @@ impl DownloadManager {
                 {
                     if let Some(cid) = first_page.get("cid") {
                         task.cid = Some(cid.clone());
-                        self.sync_task(&task, false);
+                        self.sync_task(&task, cancel, false);
                     }
                 }
             }
@@ -609,7 +653,7 @@ impl DownloadManager {
         if start_stage != "mergePaused" && start_stage != "convertPaused" {
             task.status = "downloading".to_string();
             task.error = None;
-            self.sync_task(&task, true);
+            self.sync_task(&task, cancel, true);
 
             let need_url = (task.output_file_type == "audio"
                 && !is_url_valid(task.audio_url.as_deref()))
@@ -619,7 +663,7 @@ impl DownloadManager {
                             && !is_url_valid(task.audio_url.as_deref()))));
             if need_url {
                 self.resolve_download_urls(&mut task).await?;
-                self.sync_task(&task, true);
+                self.sync_task(&task, cancel, true);
             }
 
             if cancel.is_cancelled() {
@@ -627,6 +671,9 @@ impl DownloadManager {
             }
 
             self.resolve_content_lengths(&mut task).await?;
+            if cancel.is_cancelled() {
+                return Ok(());
+            }
 
             let temp_dir = download_temp_root(&self.storage).join(&task.id);
             tokio::fs::create_dir_all(&temp_dir)
@@ -653,7 +700,7 @@ impl DownloadManager {
                     build_chunks(&mut task.chunks, "video", task.video_total_bytes);
                 }
             }
-            self.sync_task(&task, true);
+            self.sync_task(&task, cancel, true);
 
             self.download_chunks(&mut task, &temp_dir, cancel).await?;
             if cancel.is_cancelled() {
@@ -663,7 +710,7 @@ impl DownloadManager {
 
         if start_stage != "convertPaused" {
             task.status = "merging".to_string();
-            self.sync_task(&task, true);
+            self.sync_task(&task, cancel, true);
             self.merge_chunks(&mut task, cancel).await?;
             if cancel.is_cancelled() {
                 return Ok(());
@@ -671,29 +718,66 @@ impl DownloadManager {
         }
 
         task.status = "converting".to_string();
-        self.sync_task(&task, true);
+        self.sync_task(&task, cancel, true);
         self.convert_with_ffmpeg(&mut task, cancel).await?;
-        if cancel.is_cancelled() {
-            return Ok(());
-        }
+        self.complete_task(id, task, cancel).await;
+        Ok(())
+    }
 
-        cleanup_temp_dir(task.temp_dir.as_deref(), &self.storage).await;
-        task.chunks.clear();
+    async fn complete_task(
+        &self,
+        id: &str,
+        mut task: FullMediaDownloadTask,
+        cancel: &CancellationToken,
+    ) {
+        let temp_dir = task.temp_dir.take().filter(|dir| {
+            let path = Path::new(dir);
+            path.file_name().and_then(|name| name.to_str()) == Some(id)
+                && !task
+                    .save_path
+                    .as_deref()
+                    .is_some_and(|output| Path::new(output).starts_with(path))
+        });
         task.download_progress = 100;
         task.merge_progress = 100;
         task.convert_progress = 100;
         task.status = "completed".to_string();
         task.error = None;
-        self.sync_task(&task, true);
-        Ok(())
+        task.release_completed_data();
+        // A shutdown during cleanup must not save a resumable task with deleted input files.
+        if self.update_running_task(id, cancel, |entry| *entry = task) {
+            cleanup_temp_dir(temp_dir.as_deref(), &self.storage).await;
+            self.broadcast_update(id, true);
+        }
     }
 
-    fn sync_task(&self, task: &FullMediaDownloadTask, force_emit: bool) {
-        let public = task.to_public();
-        if let Some(entry) = self.tasks.write().get_mut(&task.id) {
-            *entry = task.clone();
+    fn update_running_task(
+        &self,
+        id: &str,
+        cancel: &CancellationToken,
+        update: impl FnOnce(&mut FullMediaDownloadTask),
+    ) -> bool {
+        let mut tasks = self.tasks.write();
+        let Some(entry) = tasks.get_mut(id) else {
+            return false;
+        };
+        if cancel.is_cancelled() {
+            return false;
         }
-        self.broadcast_update(vec![public], force_emit);
+        update(entry);
+        true
+    }
+
+    // Copy the full state only at stage boundaries. Streaming progress updates just the counters.
+    fn sync_task(
+        &self,
+        task: &FullMediaDownloadTask,
+        cancel: &CancellationToken,
+        force_emit: bool,
+    ) {
+        if self.update_running_task(&task.id, cancel, |entry| *entry = task.clone()) {
+            self.broadcast_update(&task.id, force_emit);
+        }
     }
 
     async fn resolve_download_urls(&self, task: &mut FullMediaDownloadTask) -> Result<(), String> {
@@ -926,6 +1010,9 @@ impl DownloadManager {
     ) -> Result<(), String> {
         let mut initial_bytes = 0u64;
         for chunk in &mut task.chunks {
+            if cancel.is_cancelled() {
+                return Ok(());
+            }
             let chunk_path = temp_dir.join(&chunk.name);
             let expected = chunk.end - chunk.start + 1;
             if let Ok(meta) = tokio::fs::metadata(&chunk_path).await {
@@ -947,175 +1034,45 @@ impl DownloadManager {
             }
         }
 
-        let downloaded_counter = Arc::new(std::sync::atomic::AtomicU64::new(initial_bytes));
         task.downloaded_bytes = initial_bytes;
         task.download_progress = percent(initial_bytes, task.total_bytes);
-        self.sync_task(task, true);
+        self.sync_task(task, cancel, true);
 
-        let chunk_sem = Arc::new(Semaphore::new(MAX_CONCURRENT_CHUNKS));
-        let mut handles = tokio::task::JoinSet::new();
-        let total_bytes = task.total_bytes;
-
-        for (idx, chunk) in task.chunks.iter().cloned().enumerate() {
-            if chunk.done {
-                continue;
-            }
-            let url = if chunk.chunk_type == "video" {
-                task.video_url
-                    .clone()
-                    .ok_or_else(|| "缺少视频链接".to_string())?
-            } else {
-                task.audio_url
-                    .clone()
-                    .ok_or_else(|| "缺少音频链接".to_string())?
-            };
-            let chunk_path = temp_dir.join(&chunk.name);
-            let client = self.http.client();
-            let sem = chunk_sem.clone();
-            let cancel_c = cancel.clone();
-            let counter = downloaded_counter.clone();
-            let tasks_map = self.tasks.read().get(&task.id).cloned();
-            let app_handle = self.app_handle.read().clone();
-
-            handles.spawn(async move {
-                let _permit = tokio::select! {
-                    _ = cancel_c.cancelled() => return Ok::<usize, String>(idx),
-                    p = sem.acquire_owned() => p.map_err(|e| e.to_string())?,
-                };
-                if cancel_c.is_cancelled() {
-                    return Ok(idx);
+        let client = self.http.client();
+        let audio_url = task.audio_url.as_deref();
+        let video_url = task.video_url.as_deref();
+        let downloaded = AtomicU64::new(initial_bytes);
+        let id = task.id.as_str();
+        let mut last_reported = initial_bytes;
+        run_pending_chunks(
+            &mut task.chunks,
+            cancel,
+            |chunk| download_chunk(&client, chunk, audio_url, video_url, temp_dir, &downloaded),
+            || {
+                let bytes = downloaded.load(Ordering::Relaxed);
+                if bytes != last_reported {
+                    last_reported = bytes;
+                    self.sync_download_progress(id, bytes, cancel);
                 }
+            },
+        )
+        .await?;
 
-                let existing_len = tokio::fs::metadata(&chunk_path)
-                    .await
-                    .map(|m| m.len())
-                    .unwrap_or(0);
-                let expected = chunk.end - chunk.start + 1;
-                if existing_len >= expected {
-                    return Ok(idx);
-                }
-
-                let mut received = existing_len;
-                let mut file = tokio::fs::OpenOptions::new()
-                    .create(true)
-                    .append(true)
-                    .open(&chunk_path)
-                    .await
-                    .map_err(|e| format!("打开分块文件失败: {e}"))?;
-
-                let mut last_err = String::new();
-                for attempt in 0..3 {
-                    if cancel_c.is_cancelled() {
-                        return Ok(idx);
-                    }
-                    let range_start = chunk.start + received;
-                    let req = client
-                        .get(&url)
-                        .header(REFERER, BILI_REFERER)
-                        .header(ORIGIN, BILI_ORIGIN)
-                        .header(USER_AGENT, USER_AGENT_STR)
-                        .header(RANGE, format!("bytes={}-{}", range_start, chunk.end))
-                        .timeout(Duration::from_secs(30));
-
-                    match req.send().await {
-                        Ok(resp)
-                            if (resp.status().as_u16() == 206
-                                && resp
-                                    .headers()
-                                    .get("content-range")
-                                    .and_then(|h| h.to_str().ok())
-                                    .and_then(|s| s.split('/').next())
-                                    == Some(
-                                        format!("bytes {range_start}-{}", chunk.end).as_str(),
-                                    ))
-                                || (resp.status().as_u16() == 200
-                                    && range_start == 0
-                                    && resp.content_length() == Some(expected)) =>
-                        {
-                            let mut stream = resp.bytes_stream();
-                            let mut last_emit = Instant::now();
-                            let mut ok = true;
-                            while let Some(item) = tokio::select! {
-                                _ = cancel_c.cancelled() => None,
-                                next = stream.next() => next,
-                            } {
-                                match item {
-                                    Ok(bytes) => {
-                                        if bytes.len() as u64 > expected - received {
-                                            return Err("下载分块长度不匹配".to_string());
-                                        }
-                                        file.write_all(&bytes)
-                                            .await
-                                            .map_err(|e| format!("写入分块失败: {e}"))?;
-                                        received += bytes.len() as u64;
-                                        let done_total = counter.fetch_add(
-                                            bytes.len() as u64,
-                                            std::sync::atomic::Ordering::Relaxed,
-                                        ) + bytes.len() as u64;
-                                        if last_emit.elapsed() >= Duration::from_millis(300) {
-                                            last_emit = Instant::now();
-                                            if let (Some(app), Some(mut t)) =
-                                                (&app_handle, tasks_map.clone())
-                                            {
-                                                t.downloaded_bytes = done_total;
-                                                t.download_progress =
-                                                    percent(done_total, total_bytes);
-                                                t.status = "downloading".to_string();
-                                                let _ = app.emit(
-                                                    "download://sync",
-                                                    BroadcastPayload {
-                                                        payload_type: "update",
-                                                        data: vec![t.to_public()],
-                                                    },
-                                                );
-                                            }
-                                        }
-                                    }
-                                    Err(e) => {
-                                        last_err = e.to_string();
-                                        ok = false;
-                                        break;
-                                    }
-                                }
-                            }
-                            if cancel_c.is_cancelled() {
-                                return Ok(idx);
-                            }
-                            if ok && received == expected {
-                                file.flush().await.map_err(|e| e.to_string())?;
-                                return Ok(idx);
-                            }
-                        }
-                        Ok(resp) => {
-                            last_err = format!("HTTP {}", resp.status().as_u16());
-                        }
-                        Err(e) => {
-                            last_err = e.to_string();
-                        }
-                    }
-
-                    if attempt < 2 {
-                        tokio::time::sleep(Duration::from_millis(400 * (attempt + 1) as u64)).await;
-                    }
-                }
-                Err(format!("分块 {} 下载失败: {}", chunk.name, last_err))
-            });
+        if !cancel.is_cancelled() {
+            task.downloaded_bytes = downloaded.load(Ordering::Relaxed);
+            task.download_progress = percent(task.downloaded_bytes, task.total_bytes);
+            self.sync_task(task, cancel, true);
         }
-
-        while let Some(result) = handles.join_next().await {
-            let res = result.map_err(|e| e.to_string())??;
-            if !cancel.is_cancelled() {
-                if let Some(c) = task.chunks.get_mut(res) {
-                    c.done = true;
-                }
-            }
-        }
-
-        let final_downloaded = downloaded_counter.load(std::sync::atomic::Ordering::Relaxed);
-        task.downloaded_bytes = final_downloaded;
-        task.download_progress = percent(final_downloaded, task.total_bytes);
-        self.sync_task(task, true);
         Ok(())
+    }
+
+    fn sync_download_progress(&self, id: &str, bytes: u64, cancel: &CancellationToken) {
+        if self.update_running_task(id, cancel, |entry| {
+            entry.downloaded_bytes = bytes;
+            entry.download_progress = percent(bytes, entry.total_bytes);
+        }) {
+            self.emit_update(id);
+        }
     }
 
     async fn merge_chunks(
@@ -1140,7 +1097,7 @@ impl DownloadManager {
             }
         }
         task.merge_progress = percent(merged_bytes, task.total_bytes);
-        self.sync_task(task, true);
+        self.sync_merge_progress(task, cancel, true);
 
         if let Some(audio_dest) = task.audio_temp_path.clone() {
             self.merge_chunks_for_type(
@@ -1174,10 +1131,23 @@ impl DownloadManager {
         for chunk in &task.chunks {
             let _ = tokio::fs::remove_file(temp_dir.join(&chunk.name)).await;
         }
-        task.chunks.clear();
+        task.chunks = Vec::new();
         task.merge_progress = 100;
-        self.sync_task(task, true);
+        self.sync_task(task, cancel, true);
         Ok(())
+    }
+
+    fn sync_merge_progress(
+        &self,
+        task: &FullMediaDownloadTask,
+        cancel: &CancellationToken,
+        force_emit: bool,
+    ) {
+        if self.update_running_task(&task.id, cancel, |entry| {
+            entry.merge_progress = task.merge_progress;
+        }) {
+            self.broadcast_update(&task.id, force_emit);
+        }
     }
 
     async fn merge_chunks_for_type(
@@ -1189,21 +1159,14 @@ impl DownloadManager {
         merged_bytes: &mut u64,
         cancel: &CancellationToken,
     ) -> Result<(), String> {
-        let chunks: Vec<MediaDownloadChunk> = task
-            .chunks
-            .iter()
-            .filter(|c| c.chunk_type == chunk_type)
-            .cloned()
-            .collect();
-        if chunks.is_empty() {
-            return Ok(());
-        }
-
         let mut start_idx = 0usize;
         if let Ok(meta) = tokio::fs::metadata(dest_path).await {
             let existing = meta.len();
             let mut acc = 0u64;
-            for (i, c) in chunks.iter().enumerate() {
+            for (i, c) in task.chunks.iter().enumerate() {
+                if c.chunk_type != chunk_type {
+                    continue;
+                }
                 let sz = c.end - c.start + 1;
                 if existing >= acc + sz {
                     acc += sz;
@@ -1224,7 +1187,8 @@ impl DownloadManager {
             }
         }
 
-        if start_idx >= chunks.len() {
+        let remaining = &task.chunks[start_idx..];
+        if !remaining.iter().any(|c| c.chunk_type == chunk_type) {
             return Ok(());
         }
 
@@ -1236,7 +1200,10 @@ impl DownloadManager {
             .map_err(|e| format!("打开合并目标失败: {e}"))?;
 
         let mut buf = vec![0u8; 256 * 1024];
-        for chunk in &chunks[start_idx..] {
+        for chunk in remaining {
+            if chunk.chunk_type != chunk_type {
+                continue;
+            }
             if cancel.is_cancelled() {
                 return Ok(());
             }
@@ -1255,7 +1222,7 @@ impl DownloadManager {
                 out.write_all(&buf[..n]).await.map_err(|e| e.to_string())?;
                 *merged_bytes += n as u64;
                 task.merge_progress = percent(*merged_bytes, task.total_bytes);
-                self.sync_task(task, false);
+                self.sync_merge_progress(task, cancel, false);
             }
         }
         out.flush().await.map_err(|e| e.to_string())?;
@@ -1382,18 +1349,156 @@ impl DownloadManager {
             .and_then(|n| n.to_str())
             .map(ToString::to_string);
         task.convert_progress = 100;
-        self.sync_task(task, true);
+        self.sync_task(task, cancel, true);
         Ok(())
     }
 }
 
-fn normalize_restored_status(task: &mut FullMediaDownloadTask) {
-    task.status = match task.status.as_str() {
-        "downloading" | "waiting" => "downloadPaused".to_string(),
-        "merging" => "mergePaused".to_string(),
-        "converting" => "convertPaused".to_string(),
-        other => other.to_string(),
+// Borrow only the chunks occupying a download slot. Dropping the stream on error or
+// cancellation also drops the in-flight requests, including requests waiting to retry.
+async fn run_pending_chunks<'a, F>(
+    chunks: &'a mut [MediaDownloadChunk],
+    cancel: &CancellationToken,
+    mut download: impl FnMut(&'a mut MediaDownloadChunk) -> F,
+    mut report_progress: impl FnMut(),
+) -> Result<(), String>
+where
+    F: Future<Output = Result<(), String>>,
+{
+    let mut pending = chunks.iter_mut();
+    let mut active = FuturesUnordered::new();
+    let mut progress = tokio::time::interval_at(
+        tokio::time::Instant::now() + DOWNLOAD_PROGRESS_INTERVAL,
+        DOWNLOAD_PROGRESS_INTERVAL,
+    );
+    progress.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
+    loop {
+        while active.len() < MAX_CONCURRENT_CHUNKS && !cancel.is_cancelled() {
+            let Some(chunk) = pending.next() else {
+                break;
+            };
+            if !chunk.done {
+                active.push(download(chunk));
+            }
+        }
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return Ok(()),
+            _ = progress.tick() => report_progress(),
+            result = active.next() => match result {
+                Some(result) => result?,
+                None => return Ok(()),
+            },
+        }
+    }
+}
+
+async fn download_chunk(
+    client: &reqwest::Client,
+    chunk: &mut MediaDownloadChunk,
+    audio_url: Option<&str>,
+    video_url: Option<&str>,
+    temp_dir: &Path,
+    downloaded: &AtomicU64,
+) -> Result<(), String> {
+    let url = if chunk.chunk_type == "video" {
+        video_url.ok_or_else(|| "缺少视频链接".to_string())?
+    } else {
+        audio_url.ok_or_else(|| "缺少音频链接".to_string())?
     };
+    let chunk_path = temp_dir.join(&chunk.name);
+    let existing_len = tokio::fs::metadata(&chunk_path)
+        .await
+        .map(|m| m.len())
+        .unwrap_or(0);
+    let expected = chunk.end - chunk.start + 1;
+    if existing_len >= expected {
+        chunk.done = true;
+        return Ok(());
+    }
+
+    let mut received = existing_len;
+    let mut file = tokio::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&chunk_path)
+        .await
+        .map_err(|e| format!("打开分块文件失败: {e}"))?;
+
+    let mut last_err = String::new();
+    for attempt in 0..3 {
+        let range_start = chunk.start + received;
+        let req = client
+            .get(url)
+            .header(REFERER, BILI_REFERER)
+            .header(ORIGIN, BILI_ORIGIN)
+            .header(USER_AGENT, USER_AGENT_STR)
+            .header(RANGE, format!("bytes={}-{}", range_start, chunk.end))
+            .timeout(Duration::from_secs(30));
+
+        match req.send().await {
+            Ok(resp)
+                if (resp.status().as_u16() == 206
+                    && resp
+                        .headers()
+                        .get("content-range")
+                        .and_then(|h| h.to_str().ok())
+                        .and_then(|s| s.split('/').next())
+                        == Some(format!("bytes {range_start}-{}", chunk.end).as_str()))
+                    || (resp.status().as_u16() == 200
+                        && range_start == 0
+                        && resp.content_length() == Some(expected)) =>
+            {
+                let mut stream = resp.bytes_stream();
+                let mut ok = true;
+                while let Some(item) = stream.next().await {
+                    match item {
+                        Ok(bytes) => {
+                            if bytes.len() as u64 > expected - received {
+                                return Err("下载分块长度不匹配".to_string());
+                            }
+                            file.write_all(&bytes)
+                                .await
+                                .map_err(|e| format!("写入分块失败: {e}"))?;
+                            received += bytes.len() as u64;
+                            downloaded.fetch_add(bytes.len() as u64, Ordering::Relaxed);
+                        }
+                        Err(e) => {
+                            last_err = e.to_string();
+                            ok = false;
+                            break;
+                        }
+                    }
+                }
+                if ok && received == expected {
+                    file.flush().await.map_err(|e| e.to_string())?;
+                    chunk.done = true;
+                    return Ok(());
+                }
+            }
+            Ok(resp) => {
+                last_err = format!("HTTP {}", resp.status().as_u16());
+            }
+            Err(e) => {
+                last_err = e.to_string();
+            }
+        }
+
+        if attempt < 2 {
+            tokio::time::sleep(Duration::from_millis(400 * (attempt + 1) as u64)).await;
+        }
+    }
+    Err(format!("分块 {} 下载失败: {}", chunk.name, last_err))
+}
+
+fn restored_status(status: &str) -> &str {
+    match status {
+        "downloading" | "waiting" => "downloadPaused",
+        "merging" => "mergePaused",
+        "converting" => "convertPaused",
+        other => other,
+    }
 }
 
 fn value_to_string(v: &Value) -> Option<String> {

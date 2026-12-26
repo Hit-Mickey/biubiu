@@ -1,6 +1,6 @@
 import React, { useCallback } from "react";
 
-import type { FavMedia } from "@/service/fav-resource";
+import type { FavFolderItem } from "@/store/fav-folder-items";
 
 import MusicCard from "@/components/music-card";
 import VirtualGridPageList from "@/components/virtual-grid-page-list";
@@ -8,14 +8,14 @@ import VirtualGridPageList from "@/components/virtual-grid-page-list";
 import { getContextMenus } from "./menu";
 
 interface FavoriteGridListProps {
-  items: FavMedia[];
+  items: FavFolderItem[];
   hasMore: boolean;
   loading: boolean;
   onLoadMore: () => void;
   getScrollElement: () => HTMLElement | null;
   isCreatedBySelf: boolean;
-  onMenuAction: (key: string, item: FavMedia) => void;
-  onItemPress: (item: FavMedia) => void;
+  onMenuAction: (key: string, item: FavFolderItem) => void;
+  onItemPress: (item: FavFolderItem) => void;
 }
 
 const FavoriteGridList: React.FC<FavoriteGridListProps> = ({
@@ -29,7 +29,7 @@ const FavoriteGridList: React.FC<FavoriteGridListProps> = ({
   onItemPress,
 }) => {
   const renderGridItem = useCallback(
-    (item: FavMedia) => {
+    (item: FavFolderItem) => {
       const canPlay = [2, 12].includes(item.type);
 
       return (
@@ -39,11 +39,11 @@ const FavoriteGridList: React.FC<FavoriteGridListProps> = ({
           key={item.id}
           title={item.title}
           cover={item.cover}
-          playCount={item.cnt_info?.play}
+          playCount={item.playCount}
           duration={item.duration}
-          ownerName={item.upper?.name}
-          ownerMid={item.upper?.mid}
-          time={item.fav_time}
+          ownerName={item.ownerName}
+          ownerMid={item.ownerMid}
+          time={item.favTime}
           menus={getContextMenus({
             isCreatedBySelf,
             type: item.type,

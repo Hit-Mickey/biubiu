@@ -32,6 +32,7 @@ const LeftControl = () => {
         <Image
           radius="md"
           src={playItem?.pageCover || playItem?.cover}
+          coverEdge={window.devicePixelRatio > 2 ? 256 : 128}
           width={56}
           height={56}
           classNames={{

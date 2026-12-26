@@ -37,7 +37,7 @@ export function libraryThumbnailUrl(id: string, listId?: string, revision?: stri
  * Resolve biu-webdav:// URLs to loopback HTTP URLs when running under Tauri.
  * Standard http(s) URLs pass through unchanged.
  */
-export function resolveMediaUrl(url?: string): string | undefined {
+export function resolveMediaUrl(url?: string, coverEdge?: 128 | 256): string | undefined {
   if (!url) return url;
   if (!isTauriRuntime()) return url;
 
@@ -57,7 +57,8 @@ export function resolveMediaUrl(url?: string): string | undefined {
     if (slashIdx <= 0) return url;
     const kind = rest.slice(0, slashIdx);
     const pathPart = rest.slice(slashIdx + 1);
-    const query = token ? `?token=${encodeURIComponent(token)}` : "";
+    const edge = kind === "cover" && coverEdge ? `&edge=${coverEdge}` : "";
+    const query = token ? `?token=${encodeURIComponent(token)}${edge}` : "";
     return `${base}/webdav/${kind}/${pathPart}${query}`;
   }
 

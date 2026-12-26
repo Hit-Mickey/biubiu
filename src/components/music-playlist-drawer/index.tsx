@@ -1,8 +1,7 @@
-import React, { useCallback, useMemo, useRef } from "react";
+import { useCallback, useMemo, useRef } from "react";
 
 import { addToast, Drawer, DrawerBody, DrawerContent, DrawerHeader } from "@heroui/react";
 import { RiDeleteBinLine, RiFocus3Line } from "@remixicon/react";
-import { uniqBy } from "es-toolkit/array";
 
 import { detectPlatform } from "@/bridge/env";
 import { usePhoneDrawer } from "@/common/utils/phone-drawer";
@@ -10,12 +9,13 @@ import { openBiliVideoLink } from "@/common/utils/url";
 import { type ScrollRefObject } from "@/components/scroll-container";
 import { VirtualList } from "@/components/virtual-list";
 import { useModalStore } from "@/store/modal";
-import { isBilibiliSource, isSame, usePlayList, type PlayData } from "@/store/play-list";
+import { isSame, usePlayList, type PlayData } from "@/store/play-list";
 import { useUser } from "@/store/user";
 
 import Empty from "../empty";
 import IconButton from "../icon-button";
 import ListItem from "./list-item";
+import { drawerRows } from "./rows";
 
 const RowHeight = 64;
 
@@ -28,19 +28,11 @@ const PlayListDrawer = () => {
   const list = usePlayList(s => s.list);
   const playId = usePlayList(s => s.playId);
   const clear = usePlayList(s => s.clear);
-  const user = useUser(s => s.user);
+  const isLogin = useUser(s => Boolean(s.user?.isLogin));
   const playListItem = usePlayList(state => state.playListItem);
 
   const playItem = useMemo(() => list.find(item => item.id === playId), [list, playId]);
-  const pureList = useMemo(() => {
-    return uniqBy(list, item =>
-      !isBilibiliSource(item.source)
-        ? `${item.source}:${item.id}`
-        : item.type === "mv"
-          ? `mv:${item.bvid}`
-          : `audio:${item.sid}`,
-    );
-  }, [list]);
+  const pureList = useMemo(() => drawerRows(list), [list]);
 
   const handleAction = useCallback(async (key: string, item: PlayData) => {
     switch (key) {
@@ -161,7 +153,7 @@ const PlayListDrawer = () => {
               renderItem={item => (
                 <ListItem
                   data={item}
-                  isLogin={Boolean(user?.isLogin)}
+                  isLogin={isLogin}
                   isPlaying={isSame(playItem, item)}
                   onClose={() => setOpen(false)}
                   onPress={() => playListItem(item.id)}

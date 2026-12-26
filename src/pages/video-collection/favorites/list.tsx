@@ -1,6 +1,6 @@
 import React from "react";
 
-import type { FavMedia } from "@/service/fav-resource";
+import type { FavFolderItem } from "@/store/fav-folder-items";
 
 import { formatSecondsToDate } from "@/common/utils/time";
 import MusicListItem from "@/components/music-list-item";
@@ -11,14 +11,14 @@ import { useSettings } from "@/store/settings";
 import { getContextMenus } from "./menu";
 
 interface FavoriteListProps {
-  items: FavMedia[];
+  items: FavFolderItem[];
   hasMore: boolean;
   loading: boolean;
   onLoadMore: () => void;
   getScrollElement: () => HTMLElement | null;
   isCreatedBySelf: boolean;
-  onMenuAction: (key: string, item: FavMedia) => void;
-  onItemPress: (item: FavMedia) => void;
+  onMenuAction: (key: string, item: FavFolderItem) => void;
+  onItemPress: (item: FavFolderItem) => void;
 }
 
 const FavoriteList: React.FC<FavoriteListProps> = ({
@@ -56,11 +56,11 @@ const FavoriteList: React.FC<FavoriteListProps> = ({
               bvid={item.bvid}
               sid={item.id}
               cover={item.cover}
-              upName={item.upper?.name}
-              upMid={item.upper?.mid}
-              playCount={item.cnt_info?.play}
+              upName={item.ownerName}
+              upMid={item.ownerMid}
+              playCount={item.playCount}
               duration={item.duration}
-              pubTime={formatSecondsToDate(item.fav_time)}
+              pubTime={formatSecondsToDate(item.favTime)}
               onPress={canPlay ? () => onItemPress(item) : undefined}
               menus={getContextMenus({
                 isCreatedBySelf,

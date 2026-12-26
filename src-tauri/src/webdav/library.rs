@@ -1,7 +1,8 @@
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use futures_util::stream::{self, StreamExt};
 use parking_lot::{Mutex, RwLock};
@@ -24,12 +25,14 @@ use super::client::{
 use super::crypto::{decrypt_secret, encrypt_secret};
 use super::metadata::{
     file_stem_and_ext, find_sidecars, image_mime_for_ext, is_supported_audio_ext, read_cover_file,
-    read_lyric_file, read_remote_audio_tags, ParsedAudioTags, StoredTrack,
+    read_lyric_file, read_remote_audio_tags, Cover, ParsedAudioTags, StoredTrack, TagPurpose,
 };
 
 const MAX_BACKUP_BYTES: usize = 8 * 1024 * 1024;
 const TAG_CONCURRENCY: usize = 4;
 const TAG_BATCH_SIZE: usize = 32;
+const TAG_SAVE_INTERVAL: Duration = Duration::from_secs(5);
+const TAG_SAVE_BATCHES: usize = 8;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -125,6 +128,14 @@ pub struct WebDavLibraryPublic {
     pub preferences: WebDavPreferences,
 }
 
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct WebDavTagsUpdate<'a> {
+    list_id: &'a str,
+    synced_at: i64,
+    tracks: &'a [WebDavTrackPublic],
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct WebDavRemoveResult {
@@ -146,7 +157,7 @@ pub struct BackupTarget {
     pub name: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct StoredList {
     id: String,
@@ -165,7 +176,7 @@ struct StoredList {
     synced_at: i64,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[derive(Debug, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 struct LibraryData {
     #[serde(default)]
@@ -185,9 +196,10 @@ pub struct WebDavManager {
     syncing: Mutex<HashMap<String, broadcast::Sender<Result<(), String>>>>,
     tag_batches: Mutex<HashMap<String, u64>>,
     next_tag_batch: AtomicU64,
+    tags_dirty: AtomicBool,
     pub(crate) playback: super::playback::Playback,
     errors: Mutex<HashMap<String, String>>,
-    cover_cache: Mutex<HashMap<String, (String, Vec<u8>)>>,
+    cover_cache: Mutex<HashMap<String, Cover>>,
     thumbnail_requests: Semaphore,
     app_handle: RwLock<Option<AppHandle>>,
 }
@@ -251,10 +263,9 @@ impl WebDavManager {
     pub fn new(storage: Arc<StorageManager>, http: Arc<BiliHttpClient>) -> Self {
         let cache = WebDavCache::new(storage.data_dir());
         let data = storage
-            .read_json("webdav")
+            .read_json_as::<LibraryData>("webdav")
             .ok()
             .flatten()
-            .and_then(|v| serde_json::from_value::<LibraryData>(v).ok())
             .unwrap_or_default();
         Self {
             storage,
@@ -265,6 +276,7 @@ impl WebDavManager {
             syncing: Mutex::new(HashMap::new()),
             tag_batches: Mutex::new(HashMap::new()),
             next_tag_batch: AtomicU64::new(0),
+            tags_dirty: AtomicBool::new(false),
             playback: Default::default(),
             errors: Mutex::new(HashMap::new()),
             cover_cache: Mutex::new(HashMap::new()),
@@ -277,18 +289,46 @@ impl WebDavManager {
         *self.app_handle.write() = Some(handle);
     }
 
-    fn emit_change(&self, removed: Vec<String>) {
+    fn emit_change(&self, removed: &[String]) {
         if let Some(app) = self.app_handle.read().as_ref() {
             let _ = app.emit("webdav://change", removed);
         }
     }
 
-    fn persist(&self, removed: Vec<String>) {
-        let snapshot = self.data.read().clone();
-        if let Ok(val) = serde_json::to_value(&snapshot) {
-            let _ = self.storage.write_json("webdav", &val);
+    fn save_snapshot(&self) {
+        if self
+            .storage
+            .write_json_snapshot("webdav", || serde_json::to_vec_pretty(&*self.data.read()))
+            .is_err()
+        {
+            self.tags_dirty.store(true, Ordering::Release);
         }
+    }
+
+    pub(crate) fn flush_tags(&self) {
+        if self.tags_dirty.swap(false, Ordering::AcqRel) {
+            self.save_snapshot();
+        }
+    }
+
+    fn persist(&self, removed: &[String]) {
+        self.tags_dirty.store(false, Ordering::Release);
+        self.save_snapshot();
         self.emit_change(removed);
+    }
+
+    fn emit_tags(&self, list_id: &str, synced_at: i64, tracks: &[WebDavTrackPublic]) {
+        if let Some(app) = self.app_handle.read().as_ref() {
+            let _ = app.emit_to(
+                "main",
+                "webdav://tags",
+                WebDavTagsUpdate {
+                    list_id,
+                    synced_at,
+                    tracks,
+                },
+            );
+        }
     }
 
     fn resolve_password(&self, url: &str, username: &str) -> String {
@@ -328,7 +368,7 @@ impl WebDavManager {
             .collect()
     }
 
-    fn remember_cover(&self, version: &str, image: &(String, Vec<u8>)) {
+    fn remember_cover(&self, version: &str, image: &Cover) {
         const MAX_BYTES: usize = 8 * 1024 * 1024;
         if image.1.len() > MAX_BYTES {
             return;
@@ -347,7 +387,18 @@ impl WebDavManager {
     }
 
     pub fn get_library(&self) -> WebDavLibraryPublic {
+        self.library_view(None)
+    }
+
+    // Queue repair needs all lists. The library page needs only one list's tracks.
+    pub fn library_view(&self, selected: Option<&str>) -> WebDavLibraryPublic {
         let data = self.data.read();
+        let selected = selected.and_then(|id| {
+            data.lists
+                .iter()
+                .find(|l| l.id == id)
+                .or_else(|| data.lists.first())
+        });
         let sess = self.session_passwords.read();
         let syncing = self.syncing.lock();
         let errors = self.errors.lock();
@@ -355,7 +406,16 @@ impl WebDavManager {
             .lists
             .iter()
             .map(|l| {
-                let hidden: HashSet<&str> = l.hidden_ids.iter().map(|s| s.as_str()).collect();
+                let tracks = if selected.is_none_or(|s| s.id == l.id) {
+                    let hidden: HashSet<&str> = l.hidden_ids.iter().map(String::as_str).collect();
+                    l.tracks
+                        .iter()
+                        .filter(|t| !hidden.contains(t.id.as_str()))
+                        .map(to_public_track)
+                        .collect()
+                } else {
+                    Vec::new()
+                };
                 let key = password_key(&l.url, &l.username);
                 let has_password = data.passwords.contains_key(&key) || sess.contains_key(&key);
                 WebDavListPublic {
@@ -367,12 +427,7 @@ impl WebDavManager {
                     include_subdirectories: l.include_subdirectories,
                     lazy_metadata: l.lazy_metadata,
                     remove_remote_files: l.remove_remote_files,
-                    tracks: l
-                        .tracks
-                        .iter()
-                        .filter(|t| !hidden.contains(t.id.as_str()))
-                        .map(to_public_track)
-                        .collect(),
+                    tracks,
                     synced_at: l.synced_at,
                     has_password,
                     is_syncing: syncing.contains_key(&l.id),
@@ -395,7 +450,7 @@ impl WebDavManager {
             self.cache.invalidate_writers();
         }
         self.data.write().preferences = preferences;
-        self.persist(Vec::new());
+        self.persist(&[]);
     }
 
     pub fn clear_cache(&self) -> Result<(), String> {
@@ -417,13 +472,21 @@ impl WebDavManager {
             .collect()
     }
 
-    fn get_list_clone(&self, id: &str) -> Result<StoredList, String> {
+    fn list_config(&self, id: &str) -> Result<WebDavListConfig, String> {
         self.data
             .read()
             .lists
             .iter()
             .find(|l| l.id == id)
-            .cloned()
+            .map(|list| WebDavListConfig {
+                name: list.name.clone(),
+                url: list.url.clone(),
+                username: list.username.clone(),
+                directory: list.directory.clone(),
+                include_subdirectories: list.include_subdirectories,
+                lazy_metadata: list.lazy_metadata,
+                remove_remote_files: list.remove_remote_files,
+            })
             .ok_or_else(|| "未找到对应的 WebDAV 列表".to_string())
     }
 
@@ -504,7 +567,7 @@ impl WebDavManager {
             }
         }
         self.playback.discard();
-        self.persist(Vec::new());
+        self.persist(&[]);
         self.tag_batches.lock().remove(&id);
 
         let this = self.clone();
@@ -520,7 +583,7 @@ impl WebDavManager {
     }
 
     pub async fn refresh_list(self: &Arc<Self>, id: &str) -> Result<(), String> {
-        let list = self.get_list_clone(id)?;
+        let list = self.list_config(id)?;
         let waiter = {
             let mut s = self.syncing.lock();
             if let Some(existing) = s.get(id) {
@@ -535,24 +598,29 @@ impl WebDavManager {
             return rx.recv().await.unwrap_or(Ok(()));
         }
         self.errors.lock().remove(id);
-        self.emit_change(Vec::new());
+        self.emit_change(&[]);
 
         let password = self.resolve_password(&list.url, &list.username);
-        let result = self.scan_list(&list, &password).await;
+        let result = self.scan_list(id, &list, &password).await;
 
         let tx = self.syncing.lock().remove(id);
         match result {
-            Ok((new_tracks, removed_ids)) => {
+            Ok(mut new_tracks) => {
                 let should_read_tags = !list.lazy_metadata;
-                {
+                let removed_ids = {
                     let mut data = self.data.write();
                     if let Some(target) = data.lists.iter_mut().find(|l| l.id == id) {
-                        target.tracks = new_tracks;
+                        let removed = reuse_tags(&mut target.tracks, &mut new_tracks);
+                        std::mem::swap(&mut target.tracks, &mut new_tracks);
                         target.hidden_ids.clear();
                         target.synced_at = chrono::Utc::now().timestamp_millis();
+                        removed
+                    } else {
+                        Vec::new()
                     }
-                }
-                self.persist(removed_ids);
+                };
+                drop(new_tracks);
+                self.persist(&removed_ids);
                 if let Some(tx) = tx {
                     let _ = tx.send(Ok(()));
                 }
@@ -565,7 +633,7 @@ impl WebDavManager {
             }
             Err(err) => {
                 self.errors.lock().insert(id.to_string(), err.clone());
-                self.emit_change(Vec::new());
+                self.emit_change(&[]);
                 if let Some(tx) = tx {
                     let _ = tx.send(Err(err.clone()));
                 }
@@ -576,17 +644,12 @@ impl WebDavManager {
 
     async fn scan_list(
         &self,
-        list: &StoredList,
+        id: &str,
+        list: &WebDavListConfig,
         password: &str,
-    ) -> Result<(Vec<StoredTrack>, Vec<String>), String> {
+    ) -> Result<Vec<StoredTrack>, String> {
         let client = self.build_client(&list.url, &list.username, password)?;
         let root_dir = resolve_webdav_directory(&client.base, &list.directory);
-
-        let prev_by_id: HashMap<String, StoredTrack> = list
-            .tracks
-            .iter()
-            .map(|t| (t.id.clone(), t.clone()))
-            .collect();
 
         let mut queue = vec![(root_dir.clone(), 0)];
         let mut visited = HashSet::new();
@@ -610,7 +673,7 @@ impl WebDavManager {
                 })
                 .map(|e| {
                     let key = (
-                        &list.id,
+                        id,
                         &list.url,
                         &list.username,
                         &e.path,
@@ -638,13 +701,13 @@ impl WebDavManager {
                 if entry.size == Some(0) || !is_supported_audio_ext(&ext) {
                     continue;
                 }
-                let track_id = digest_parts(&[&list.id, &list.url, &list.username, &entry.path]);
+                let track_id = digest_parts(&[id, &list.url, &list.username, &entry.path]);
                 let folder = relative_folder(&root_dir, &entry.path);
                 let (cover_path, lyric_path) =
                     sidecars.get(&entry.path).cloned().unwrap_or((None, None));
 
-                let mut track = StoredTrack {
-                    id: track_id.clone(),
+                tracks.push(StoredTrack {
+                    id: track_id,
                     path: entry.path,
                     title: stem,
                     filename: entry.filename,
@@ -670,46 +733,17 @@ impl WebDavManager {
                     lyric_path,
                     tags_version: None,
                     metadata_parsed: false,
-                };
-
-                let ver = track_version(&track);
-                if let Some(prev) = prev_by_id.get(&track_id) {
-                    let reused = prev.tags_version.as_deref() == Some(ver.as_str())
-                        || (prev.metadata_parsed && track_version(prev) == ver);
-                    if reused {
-                        track.title = prev.title.clone();
-                        track.artist = prev.artist.clone();
-                        track.album = prev.album.clone();
-                        track.duration = prev.duration;
-                        track.year = prev.year;
-                        track.disc = prev.disc;
-                        track.track = prev.track;
-                        track.lossless = prev.lossless;
-                        track.has_cover = prev.has_cover || track.cover_path.is_some();
-                        track.tags_version = Some(ver);
-                        track.metadata_parsed = true;
-                    }
-                }
-
-                tracks.push(track);
+                });
             }
         }
 
         tracks.sort_by(|a, b| a.folder.cmp(&b.folder).then(a.filename.cmp(&b.filename)));
 
-        let new_ids: HashSet<&str> = tracks.iter().map(|t| t.id.as_str()).collect();
-        let removed: Vec<String> = list
-            .tracks
-            .iter()
-            .filter(|t| !new_ids.contains(t.id.as_str()))
-            .map(|t| t.id.clone())
-            .collect();
-
-        Ok((tracks, removed))
+        Ok(tracks)
     }
 
     fn spawn_tag_reader(self: &Arc<Self>, list_id: String) {
-        let Ok(list) = self.get_list_clone(&list_id) else {
+        let Ok(list) = self.list_config(&list_id) else {
             self.tag_batches.lock().remove(&list_id);
             return;
         };
@@ -717,15 +751,24 @@ impl WebDavManager {
             self.tag_batches.lock().remove(&list_id);
             return;
         }
-        let pending: Vec<StoredTrack> = list
-            .tracks
-            .iter()
-            .filter(|track| {
-                let ver = track_version(track);
-                track.tags_version.as_deref() != Some(ver.as_str())
-            })
-            .cloned()
-            .collect();
+        let pending = {
+            let data = self.data.read();
+            let Some(target) = data.lists.iter().find(|l| l.id == list_id) else {
+                return;
+            };
+            target
+                .tracks
+                .iter()
+                .enumerate()
+                .filter(|(_, track)| {
+                    track
+                        .tags_version
+                        .as_ref()
+                        .is_none_or(|v| v != &track_version(track))
+                })
+                .map(|(index, track)| (index, track.id.clone()))
+                .collect::<Vec<_>>()
+        };
         if pending.is_empty() {
             self.tag_batches.lock().remove(&list_id);
             return;
@@ -739,66 +782,89 @@ impl WebDavManager {
 
         let this = self.clone();
         tokio::spawn(async move {
+            let mut last_save = Instant::now();
+            let mut dirty_batches = 0;
             for chunk in pending.chunks(TAG_BATCH_SIZE) {
                 if this.tag_batches.lock().get(&list_id) != Some(&batch_id) {
                     return;
                 }
+                // Keep IDs for future batches, and only clone tracks that are about to be read.
+                let batch = {
+                    let data = this.data.read();
+                    let Some(target) = data.lists.iter().find(|l| l.id == list_id) else {
+                        return;
+                    };
+                    chunk
+                        .iter()
+                        .filter_map(|(index, id)| {
+                            let index = track_index(&target.tracks, *index, id)?;
+                            Some((index, target.tracks[index].clone()))
+                        })
+                        .collect::<Vec<_>>()
+                };
                 let client_ref = &client;
                 let storage = &this.storage;
-                let updates: Vec<(String, String, ParsedAudioTags)> =
-                    stream::iter(chunk.iter().cloned())
-                        .map(|track| async move {
-                            let ver = track_version(&track);
-                            let mut parsed =
-                                read_remote_audio_tags(client_ref, &track).await.ok()?;
-                            // Keep only the presence flag in the batch. Reuse the bytes we
-                            // already fetched, so opening the list needs no second tag scan.
-                            if let Some((_, bytes)) = parsed.cover.as_mut() {
-                                if track.cover_path.is_none() {
-                                    remote_thumbnail(
-                                        storage.clone(),
-                                        format!("dav:{ver}"),
-                                        std::mem::take(bytes),
-                                    )
-                                    .await;
-                                } else {
-                                    *bytes = Vec::new();
-                                }
+                let updates: Vec<_> = stream::iter(batch)
+                    .map(|(index, track)| async move {
+                        let ver = track_version(&track);
+                        let mut parsed =
+                            read_remote_audio_tags(client_ref, &track, TagPurpose::Metadata)
+                                .await
+                                .ok()?;
+                        // Keep only the presence flag in the batch. Reuse the bytes we
+                        // already fetched, so opening the list needs no second tag scan.
+                        if let Some((_, bytes)) = parsed.cover.as_mut() {
+                            if track.cover_path.is_none() {
+                                remote_thumbnail(
+                                    storage.clone(),
+                                    format!("dav:{ver}"),
+                                    std::mem::take(bytes),
+                                    128,
+                                )
+                                .await;
+                            } else {
+                                *bytes = Default::default();
                             }
-                            Some((track.id, ver, parsed))
-                        })
-                        .buffer_unordered(TAG_CONCURRENCY)
-                        .filter_map(|item| async move { item })
-                        .collect()
-                        .await;
+                        }
+                        Some((index, track.id, ver, parsed))
+                    })
+                    .buffer_unordered(TAG_CONCURRENCY)
+                    .filter_map(|item| async move { item })
+                    .collect()
+                    .await;
                 if this.tag_batches.lock().get(&list_id) != Some(&batch_id) {
                     return;
                 }
-                if updates.is_empty() {
-                    continue;
-                }
-                let mut changed = false;
-                {
+                let (synced_at, changed) = {
                     let mut data = this.data.write();
-                    if let Some(target) = data.lists.iter_mut().find(|l| l.id == list_id) {
-                        let mut updates_map: HashMap<String, (String, ParsedAudioTags)> = updates
-                            .into_iter()
-                            .map(|(track_id, ver, parsed)| (track_id, (ver, parsed)))
-                            .collect();
-                        for track in &mut target.tracks {
-                            if let Some((ver, parsed)) = updates_map.remove(&track.id) {
-                                if track_version(track) == ver {
-                                    apply_parsed_tags(track, &parsed, &ver);
-                                    changed = true;
-                                }
-                            }
+                    let Some(target) = data.lists.iter_mut().find(|l| l.id == list_id) else {
+                        return;
+                    };
+                    let mut changed = Vec::with_capacity(updates.len());
+                    for (index, id, ver, parsed) in updates {
+                        let Some(index) = track_index(&target.tracks, index, &id) else {
+                            continue;
+                        };
+                        let track = &mut target.tracks[index];
+                        if track_version(track) == ver {
+                            apply_parsed_tags(track, parsed, ver);
+                            changed.push(to_public_track(track));
                         }
                     }
+                    (target.synced_at, changed)
+                };
+                if !changed.is_empty() {
+                    this.tags_dirty.store(true, Ordering::Release);
+                    dirty_batches += 1;
+                    this.emit_tags(&list_id, synced_at, &changed);
                 }
-                if changed {
-                    this.persist(Vec::new());
+                if dirty_batches >= TAG_SAVE_BATCHES || last_save.elapsed() >= TAG_SAVE_INTERVAL {
+                    this.flush_tags();
+                    dirty_batches = 0;
+                    last_save = Instant::now();
                 }
             }
+            this.flush_tags();
             let mut batches = this.tag_batches.lock();
             if batches.get(&list_id) == Some(&batch_id) {
                 batches.remove(&list_id);
@@ -818,7 +884,7 @@ impl WebDavManager {
         };
         self.tag_batches.lock().remove(id);
         self.errors.lock().remove(id);
-        self.persist(removed);
+        self.persist(&removed);
         Ok(())
     }
 
@@ -828,20 +894,38 @@ impl WebDavManager {
         track_ids: Vec<String>,
         delete_files: bool,
     ) -> Result<WebDavRemoveResult, String> {
-        let list = self.get_list_clone(id)?;
-        let target_set: HashSet<String> = track_ids.into_iter().collect();
+        let mut target_set: HashSet<String> = track_ids.into_iter().collect();
         let mut removed = Vec::new();
         let mut first_error: Option<String> = None;
 
-        if delete_files && list.remove_remote_files {
-            let password = self.resolve_password(&list.url, &list.username);
-            let client = self.build_client(&list.url, &list.username, &password)?;
-            for track in &list.tracks {
-                if !target_set.contains(&track.id) {
-                    continue;
-                }
-                match client.remove(&track.path).await {
-                    Ok(()) => removed.push(track.id.clone()),
+        // Capture the selected paths and their connection in a single read.
+        let remote = {
+            let data = self.data.read();
+            let list = data
+                .lists
+                .iter()
+                .find(|l| l.id == id)
+                .ok_or("未找到对应的 WebDAV 列表")?;
+            (delete_files && list.remove_remote_files).then(|| {
+                let selected: Vec<_> = list
+                    .tracks
+                    .iter()
+                    .filter_map(|track| {
+                        target_set
+                            .take(&track.id)
+                            .map(|id| (id, track.path.clone()))
+                    })
+                    .collect();
+                (list.url.clone(), list.username.clone(), selected)
+            })
+        };
+        if let Some((url, username, selected)) = remote {
+            drop(target_set);
+            let password = self.resolve_password(&url, &username);
+            let client = self.build_client(&url, &username, &password)?;
+            for (track_id, path) in selected {
+                match client.remove(&path).await {
+                    Ok(()) => removed.push(track_id),
                     Err(err) => {
                         if first_error.is_none() {
                             first_error = Some(err);
@@ -859,18 +943,22 @@ impl WebDavManager {
         } else {
             let mut data = self.data.write();
             if let Some(l) = data.lists.iter_mut().find(|l| l.id == id) {
-                for tid in &target_set {
-                    if l.tracks.iter().any(|t| &t.id == tid) {
-                        if !l.hidden_ids.contains(tid) {
-                            l.hidden_ids.push(tid.clone());
-                        }
-                        removed.push(tid.clone());
-                    }
-                }
+                removed.extend(
+                    l.tracks
+                        .iter()
+                        .filter_map(|track| target_set.take(&track.id)),
+                );
+                let hidden: HashSet<_> = l.hidden_ids.iter().map(String::as_str).collect();
+                let additions: Vec<_> = removed
+                    .iter()
+                    .filter(|id| !hidden.contains(id.as_str()))
+                    .cloned()
+                    .collect();
+                l.hidden_ids.extend(additions);
             }
         }
 
-        self.persist(removed.clone());
+        self.persist(&removed);
         Ok(WebDavRemoveResult {
             removed,
             error: first_error,
@@ -882,7 +970,7 @@ impl WebDavManager {
         list_id: &str,
         track_id: &str,
     ) -> Result<WebDavTrackPublic, String> {
-        let (url, username, mut track, _) = self.track_details(list_id, track_id)?;
+        let (url, username, track, _) = self.track_details(list_id, track_id)?;
 
         let ver = track_version(&track);
         let already_parsed =
@@ -890,20 +978,32 @@ impl WebDavManager {
         if !already_parsed {
             let password = self.resolve_password(&url, &username);
             let client = self.build_client(&url, &username, &password)?;
-            if let Ok(parsed) = read_remote_audio_tags(&client, &track).await {
+            if let Ok(parsed) = read_remote_audio_tags(&client, &track, TagPurpose::Metadata).await
+            {
                 if let Some(cover) = &parsed.cover {
                     self.remember_cover(&ver, cover);
                 }
-                apply_parsed_tags(&mut track, &parsed, &ver);
-                {
+                let updated = {
                     let mut data = self.data.write();
-                    if let Some(l) = data.lists.iter_mut().find(|l| l.id == list_id) {
-                        if let Some(t) = l.tracks.iter_mut().find(|t| t.id == track_id) {
-                            *t = track.clone();
-                        }
+                    let list = data
+                        .lists
+                        .iter_mut()
+                        .find(|l| l.id == list_id)
+                        .ok_or("未找到对应的 WebDAV 列表")?;
+                    let current = list
+                        .tracks
+                        .iter_mut()
+                        .find(|t| t.id == track_id)
+                        .ok_or("未找到对应的 WebDAV 歌曲")?;
+                    if track_version(current) != ver {
+                        return Ok(to_public_track(current));
                     }
-                }
-                self.persist(Vec::new());
+                    apply_parsed_tags(current, parsed, ver);
+                    (list.synced_at, to_public_track(current))
+                };
+                self.save_snapshot();
+                self.emit_tags(list_id, updated.0, std::slice::from_ref(&updated.1));
+                return Ok(updated.1);
             }
         }
 
@@ -925,19 +1025,39 @@ impl WebDavManager {
             return Some(jpeg);
         }
         let (version, (_, bytes)) = self.fetch_cover(&url, &username, &track).await.ok()??;
-        remote_thumbnail(self.storage.clone(), format!("dav:{version}"), bytes).await
+        remote_thumbnail(self.storage.clone(), format!("dav:{version}"), bytes, 128).await
     }
 
     pub async fn get_track_cover(
         &self,
         list_id: &str,
         track_id: &str,
-    ) -> Result<Option<(String, Vec<u8>)>, String> {
+        edge: Option<u32>,
+    ) -> Result<Option<Cover>, String> {
         let (url, username, track, _) = self.track_details(list_id, track_id)?;
+        let edge = edge.filter(|n| matches!(n, 128 | 256));
+        let key = |version: &str| match edge {
+            Some(256) => format!("dav:256:{version}"),
+            _ => format!("dav:{version}"),
+        };
+        if edge.is_some() {
+            if let Some(jpeg) = self.storage.thumbnail(&key(&cover_version(&track))) {
+                return Ok(Some(("image/jpeg".into(), jpeg.into())));
+            }
+        }
         let Some((version, image)) = self.fetch_cover(&url, &username, &track).await? else {
             return Ok(None);
         };
         self.remember_cover(&version, &image);
+        // Keep the original for full screen and as a fallback for formats the
+        // native thumbnail decoder cannot read.
+        if let Some(size) = edge {
+            if let Some(jpeg) =
+                remote_thumbnail(self.storage.clone(), key(&version), image.1.clone(), size).await
+            {
+                return Ok(Some(("image/jpeg".into(), jpeg.into())));
+            }
+        }
         Ok(Some(image))
     }
 
@@ -948,7 +1068,7 @@ impl WebDavManager {
         url: &str,
         username: &str,
         track: &StoredTrack,
-    ) -> Result<Option<(String, (String, Vec<u8>))>, String> {
+    ) -> Result<Option<(String, Cover)>, String> {
         let ver = cover_version(track);
         if let Some(cached) = self.cover_cache.lock().get(&ver).cloned() {
             return Ok(Some((ver, cached)));
@@ -965,7 +1085,7 @@ impl WebDavManager {
                 return Ok(Some((audio_version, cached)));
             }
         }
-        if let Ok(parsed) = read_remote_audio_tags(&client, track).await {
+        if let Ok(parsed) = read_remote_audio_tags(&client, track, TagPurpose::Cover).await {
             if let Some(img) = parsed.cover {
                 return Ok(Some((track_version(track), img)));
             }
@@ -984,7 +1104,7 @@ impl WebDavManager {
                 return Ok(Some(text));
             }
         }
-        Ok(read_remote_audio_tags(&client, &track)
+        Ok(read_remote_audio_tags(&client, &track, TagPurpose::Lyrics)
             .await
             .ok()
             .and_then(|parsed| parsed.lyrics))
@@ -1052,7 +1172,7 @@ impl WebDavManager {
     }
 
     fn backup_connection(&self, id: &str) -> Result<(WebDavClient, String), String> {
-        let list = self.get_list_clone(id)?;
+        let list = self.list_config(id)?;
         let password = self.resolve_password(&list.url, &list.username);
         let client = self.build_client(&list.url, &list.username, &password)?;
         let dir = format!(
@@ -1140,15 +1260,74 @@ impl WebDavManager {
     }
 }
 
-fn apply_parsed_tags(track: &mut StoredTrack, parsed: &ParsedAudioTags, ver: &str) {
-    if let Some(ref title) = parsed.title {
-        track.title = title.clone();
+/// Deleting a file can shift a pending tag reader's index during a request.
+fn track_index(tracks: &[StoredTrack], hint: usize, id: &str) -> Option<usize> {
+    if tracks.get(hint).is_some_and(|t| t.id == id) {
+        Some(hint)
+    } else {
+        tracks.iter().position(|t| t.id == id)
+    }
+}
+
+/// Build the ID index only after the scan. Move tags, including any that
+/// arrived during the scan, out of rows that are about to be dropped.
+fn reuse_tags(previous: &mut [StoredTrack], current: &mut [StoredTrack]) -> Vec<String> {
+    let positions = {
+        let by_id: HashMap<_, _> = current
+            .iter()
+            .enumerate()
+            .map(|(i, t)| (t.id.as_str(), i))
+            .collect();
+        previous
+            .iter()
+            .map(|t| by_id.get(t.id.as_str()).copied())
+            .collect::<Vec<_>>()
+    };
+    let mut removed = Vec::new();
+    for (prev, position) in previous.iter_mut().zip(positions) {
+        let Some(index) = position else {
+            removed.push(std::mem::take(&mut prev.id));
+            continue;
+        };
+        let track = &mut current[index];
+        if !prev.metadata_parsed && prev.tags_version.is_none() {
+            continue;
+        }
+        let same_file = prev.etag == track.etag
+            && prev.size == track.size
+            && prev.modified_at == track.modified_at;
+        if same_file
+            && (prev.metadata_parsed || prev.tags_version.as_deref() == Some(&track_version(track)))
+        {
+            track.title = std::mem::take(&mut prev.title);
+            track.artist = prev.artist.take();
+            track.album = prev.album.take();
+            track.duration = prev.duration;
+            track.year = prev.year;
+            track.disc = prev.disc;
+            track.track = prev.track;
+            track.lossless = prev.lossless;
+            track.has_cover = prev.has_cover || track.cover_path.is_some();
+            track.tags_version = Some(
+                prev.tags_version
+                    .take()
+                    .unwrap_or_else(|| track_version(track)),
+            );
+            track.metadata_parsed = true;
+        }
+    }
+    removed
+}
+
+fn apply_parsed_tags(track: &mut StoredTrack, parsed: ParsedAudioTags, ver: String) {
+    if let Some(title) = parsed.title {
+        track.title = title;
     }
     if parsed.artist.is_some() {
-        track.artist = parsed.artist.clone();
+        track.artist = parsed.artist;
     }
     if parsed.album.is_some() {
-        track.album = parsed.album.clone();
+        track.album = parsed.album;
     }
     if parsed.duration.is_some() {
         track.duration = parsed.duration;
@@ -1168,7 +1347,7 @@ fn apply_parsed_tags(track: &mut StoredTrack, parsed: &ParsedAudioTags, ver: &st
     if parsed.cover.is_some() {
         track.has_cover = true;
     }
-    track.tags_version = Some(ver.to_string());
+    track.tags_version = Some(ver);
     track.metadata_parsed = true;
 }
 
@@ -1190,4 +1369,100 @@ fn is_valid_backup_name(name: &str) -> bool {
             23 => b == b'Z',
             _ => b.is_ascii_digit(),
         })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn track(id: &str) -> StoredTrack {
+        serde_json::from_value(json!({
+            "id":id, "path":format!("/{id}.flac"), "title":id, "filename":format!("{id}.flac"),
+            "folder":"/", "format":"flac", "size":123, "etag":"old",
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn refresh_moves_unchanged_tags_and_invalidates_replaced_files() {
+        let mut original = ["gone", "a", "b", "removed"].map(track);
+        for row in &mut original {
+            row.title = "已解析的标题".to_owned();
+            row.artist = Some("歌手".to_owned());
+            row.metadata_parsed = true;
+            row.tags_version = Some(track_version(row));
+            row.has_cover = true;
+        }
+        let title_ptr = original[1].title.as_ptr();
+        let mut current = ["b", "new", "a"].map(track);
+        current[0].etag = Some("replaced".to_owned());
+        assert_eq!(reuse_tags(&mut original, &mut current), ["gone", "removed"]);
+        assert!(!current[0].metadata_parsed);
+        assert_eq!(current[0].title, "b");
+        assert!(!current[1].has_cover);
+        assert_eq!(current[2].title.as_ptr(), title_ptr);
+        assert!(current[2].has_cover);
+        assert_eq!(current[2].artist.as_deref(), Some("歌手"));
+        assert_eq!(track_index(&current, 1, "a"), Some(2));
+        assert_eq!(track_index(&current, 3, "removed"), None);
+    }
+
+    #[tokio::test]
+    async fn hiding_tracks_deduplicates_ids_and_survives_reopening_the_library() {
+        let temp = tempfile::tempdir().unwrap();
+        let storage = Arc::new(StorageManager::new(temp.path().to_owned()).unwrap());
+        storage.write_json("webdav", &json!({
+            "lists":[{"id":"test", "name":"测试", "url":"https://example.org/", "username":"u",
+                      "directory":"/", "includeSubdirectories":true, "lazyMetadata":true,
+                      "removeRemoteFiles":false, "hiddenIds":["hidden"],
+                      "tracks":[track("a"), track("b"), track("hidden")]}]
+        })).unwrap();
+        let http = Arc::new(BiliHttpClient::new(temp.path().into(), Default::default()).unwrap());
+        let manager = WebDavManager::new(storage.clone(), http.clone());
+        let selected = ["b", "missing", "b"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+        let result = manager
+            .remove_tracks("test", selected, false)
+            .await
+            .unwrap();
+        assert_eq!(result.removed, ["b"]);
+        assert!(result.error.is_none());
+        let reloaded = WebDavManager::new(storage, http);
+        let view = reloaded.library_view(Some("test"));
+        assert_eq!(view.lists[0].tracks.len(), 1);
+        assert_eq!(view.lists[0].tracks[0].id, "a");
+        let data = reloaded.data.read();
+        assert_eq!(data.lists[0].hidden_ids, ["hidden", "b"]);
+        assert_eq!(data.lists[0].tracks.len(), 3);
+    }
+
+    #[test]
+    fn existing_webdav_snapshot_preserves_hidden_tracks_and_settings_on_flush() {
+        let temp = tempfile::tempdir().unwrap();
+        let storage = Arc::new(StorageManager::new(temp.path().to_owned()).unwrap());
+        let raw = json!({
+            "lists":[{"id":"test", "name":"测试", "url":"https://example.org/", "username":"u",
+                      "directory":"/", "includeSubdirectories":true, "lazyMetadata":true,
+                      "removeRemoteFiles":false, "hiddenIds":["hidden"], "tracks":[track("a"), track("hidden")]}],
+            "passwords":{"ref":"fixture"}, "preferences":{"cacheAudio":true,"debugLog":false}
+        });
+        storage.write_json("webdav", &raw).unwrap();
+        let http = Arc::new(BiliHttpClient::new(temp.path().into(), Default::default()).unwrap());
+        let manager = WebDavManager::new(storage.clone(), http.clone());
+        assert_eq!(manager.get_library().lists[0].tracks.len(), 1);
+        manager.data.write().lists[0].tracks[0].title = "新标题".into();
+        manager.tags_dirty.store(true, Ordering::Release);
+        manager.flush_tags();
+        assert!(!manager.tags_dirty.load(Ordering::Acquire));
+        let reloaded = WebDavManager::new(storage, http);
+        let data = reloaded.data.read();
+        assert_eq!(data.lists[0].tracks[0].title, "新标题");
+        assert_eq!(data.lists[0].hidden_ids, ["hidden"]);
+        assert_eq!(data.lists[0].tracks.len(), 2);
+        assert_eq!(data.passwords["ref"], "fixture");
+        assert!(data.preferences.cache_audio);
+    }
 }

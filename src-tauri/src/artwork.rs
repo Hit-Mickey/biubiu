@@ -23,7 +23,7 @@ pub(crate) fn front_cover(file: &TaggedFile) -> Option<&Picture> {
         .min_by_key(|p| p.pic_type() != PictureType::CoverFront)
 }
 
-fn thumbnail(bytes: &[u8]) -> Option<Vec<u8>> {
+fn thumbnail(bytes: &[u8], edge: u32) -> Option<Vec<u8>> {
     let mut reader = ImageReader::new(Cursor::new(bytes))
         .with_guessed_format()
         .ok()?;
@@ -32,7 +32,7 @@ fn thumbnail(bytes: &[u8]) -> Option<Vec<u8>> {
     limits.max_image_height = Some(4096);
     limits.max_alloc = Some(48 * 1024 * 1024);
     reader.limits(limits);
-    let image = reader.decode().ok()?.thumbnail(128, 128).into_rgb8();
+    let image = reader.decode().ok()?.thumbnail(edge, edge).into_rgb8();
     let mut jpeg = Vec::new();
     JpegEncoder::new_with_quality(&mut jpeg, 84)
         .encode(
@@ -58,10 +58,11 @@ async fn decode(work: impl FnOnce() -> Option<Vec<u8>> + Send + 'static) -> Opti
 pub(crate) async fn remote_thumbnail(
     storage: Arc<StorageManager>,
     version: String,
-    bytes: Vec<u8>,
+    bytes: axum::body::Bytes,
+    edge: u32,
 ) -> Option<Vec<u8>> {
     decode(move || {
-        let jpeg = thumbnail(&bytes)?;
+        let jpeg = thumbnail(&bytes, edge)?;
         storage.cache_thumbnail(&version, &jpeg);
         Some(jpeg)
     })
@@ -81,7 +82,7 @@ fn embedded_thumbnail(file: File) -> Option<Vec<u8>> {
         .ok()?;
     // Only cache absence after a successful tag read, never after an I/O error.
     match front_cover(&tagged) {
-        Some(picture) => thumbnail(picture.data()),
+        Some(picture) => thumbnail(picture.data(), 128),
         None => Some(Vec::new()),
     }
 }
@@ -139,8 +140,15 @@ mod tests {
         file.write_all(&bytes).unwrap();
         file.rewind().unwrap();
         let thumbnail = embedded_thumbnail(file).expect("local FLAC picture");
-        assert_eq!(thumbnail, super::thumbnail(front).unwrap());
-        let parsed = crate::webdav::metadata::parse_tags_from_bytes(&bytes, "flac");
-        assert_eq!(parsed.cover.unwrap().1, front);
+        assert_eq!(thumbnail, super::thumbnail(front, 128).unwrap());
+        use crate::webdav::metadata::{parse_tags_from_bytes, TagPurpose};
+        let (parsed, ok) = parse_tags_from_bytes(&bytes, "flac", TagPurpose::Metadata);
+        assert!(ok);
+        let cover = parsed.cover.unwrap();
+        assert_eq!(cover.1.as_ref(), front);
+        assert_eq!(cover.1.as_ptr(), cover.clone().1.as_ptr());
+        let (lyrics, ok) = parse_tags_from_bytes(&bytes, "flac", TagPurpose::Lyrics);
+        assert!(ok);
+        assert!(lyrics.cover.is_none());
     }
 }

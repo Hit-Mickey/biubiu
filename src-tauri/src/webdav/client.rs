@@ -283,8 +283,15 @@ impl WebDavClient {
                 status: 0,
                 message: m,
             })?;
-        let xml = crate::webdav::metadata::decode_text_bytes(&bytes);
-        Ok(parse_propfind_xml(&xml, &self.base, directory, &final_url))
+        // Reuse the response buffer for UTF-8 listings, retaining the legacy encodings.
+        let xml = String::from_utf8(bytes)
+            .unwrap_or_else(|err| crate::webdav::metadata::decode_text_bytes(err.as_bytes()));
+        Ok(parse_propfind_xml(
+            xml.trim_start_matches('\u{feff}').trim(),
+            &self.base,
+            directory,
+            &final_url,
+        ))
     }
 
     pub async fn remove(&self, path: &str) -> Result<(), String> {

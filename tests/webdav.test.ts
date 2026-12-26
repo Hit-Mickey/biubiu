@@ -46,6 +46,12 @@ describe("WebDAV shared helpers and media URL rewriting", () => {
     expect(resolveMediaUrl(webDavMediaUrl("cover", "list-1", "track-2"))).toBe(
       "http://127.0.0.1:45678/webdav/cover/list-1/track-2?token=secret%2Btoken",
     );
+    expect(resolveMediaUrl(webDavMediaUrl("cover", "list-1", "track-2"), 128)).toBe(
+      "http://127.0.0.1:45678/webdav/cover/list-1/track-2?token=secret%2Btoken&edge=128",
+    );
+    expect(resolveMediaUrl(webDavMediaUrl("audio", "list-1", "track-2"), 256)).toBe(
+      "http://127.0.0.1:45678/webdav/audio/list-1/track-2?token=secret%2Btoken",
+    );
     expect(resolveMediaUrl(webDavMediaUrl("audio", "list-1", "track-2"))).toBe(
       "http://127.0.0.1:45678/webdav/audio/list-1/track-2?token=secret%2Btoken",
     );

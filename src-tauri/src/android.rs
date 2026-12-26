@@ -4,7 +4,7 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 
-use serde::{de::DeserializeOwned, Serialize};
+use serde::de::DeserializeOwned;
 use serde_json::{json, Value};
 use tauri::{
     plugin::{Builder, PluginHandle, TauriPlugin},
@@ -41,25 +41,6 @@ pub async fn call<T: DeserializeOwned>(name: &str, args: Value) -> Result<T, Str
         .run_mobile_plugin_async(name, args)
         .await
         .map_err(|e| e.to_string())
-}
-
-pub fn notify(name: &'static str, args: &impl Serialize) {
-    use tokio::sync::mpsc::{unbounded_channel, UnboundedSender};
-    static EVENTS: OnceLock<UnboundedSender<(&'static str, Value)>> = OnceLock::new();
-    if let Ok(payload) = serde_json::to_value(args) {
-        let events = EVENTS.get_or_init(|| {
-            let (tx, mut rx) = unbounded_channel();
-            tauri::async_runtime::spawn(async move {
-                while let Some((name, payload)) = rx.recv().await {
-                    if let Err(err) = call::<()>(name, payload).await {
-                        eprintln!("[android] {name}: {err}");
-                    }
-                }
-            });
-            tx
-        });
-        let _ = events.send((name, payload));
-    }
 }
 
 pub fn create_window(app: &AppHandle, state: &Arc<AppState>) -> tauri::Result<()> {
@@ -118,11 +99,23 @@ extern "system" fn Java_com_hitmickey_biubiu_PhoneControls_command(
 }
 
 pub fn sync_media(s: &NativeAudioStateSnapshot, mix: bool) {
-    notify(
-        "syncMedia",
-        &json!({"playing":s.is_playing, "title":s.title, "artist":s.artist, "mixWithOtherApps":mix,
-        "duration":s.duration, "position":s.current_time, "rate":s.rate, "hasTrack":!s.src.is_empty()}),
-    );
+    // MediaSession updates are complete snapshots. Keep only the latest while
+    // Android's UI thread is busy. User controls still go directly to the engine.
+    static MEDIA: OnceLock<tokio::sync::watch::Sender<Value>> = OnceLock::new();
+    let events = MEDIA.get_or_init(|| {
+        let (tx, mut rx) = tokio::sync::watch::channel(Value::Null);
+        tauri::async_runtime::spawn(async move {
+            while rx.changed().await.is_ok() {
+                let payload = rx.borrow_and_update().clone();
+                if let Err(err) = call::<()>("syncMedia", payload).await {
+                    eprintln!("[android] syncMedia: {err}");
+                }
+            }
+        });
+        tx
+    });
+    let _ = events.send(json!({"playing":s.is_playing, "title":s.title, "artist":s.artist, "mixWithOtherApps":mix,
+        "duration":s.duration, "position":s.current_time, "rate":s.rate, "hasTrack":!s.src.is_empty()}));
 }
 
 pub fn secret(operation: &str, value: &str) -> Result<String, String> {

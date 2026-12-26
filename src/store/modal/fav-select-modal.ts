@@ -2,6 +2,8 @@ import type { ReactNode } from "react";
 
 import type { StateCreator } from "zustand";
 
+import { createModalSession } from "./session";
+
 export interface FavSelectModalData {
   /** 资源id */
   rid: string | number;
@@ -14,16 +16,30 @@ export interface FavSelectModalData {
 
 export interface FavSelectModalState {
   isFavSelectModalOpen: boolean;
+  favSelectModalId: number;
   favSelectModalData: FavSelectModalData | null;
   onOpenFavSelectModal: (data: FavSelectModalData) => void;
   onFavSelectModalOpenChange: (isOpen: boolean) => void;
   onCloseFavSelectModal: () => void;
 }
 
-export const createFavSelectModalSlice: StateCreator<FavSelectModalState> = set => ({
-  isFavSelectModalOpen: false,
-  favSelectModalData: null,
-  onOpenFavSelectModal: data => set({ isFavSelectModalOpen: true, favSelectModalData: data }),
-  onFavSelectModalOpenChange: isOpen => set({ isFavSelectModalOpen: isOpen }),
-  onCloseFavSelectModal: () => set({ isFavSelectModalOpen: false }),
-});
+export const createFavSelectModalSlice: StateCreator<FavSelectModalState> = set => {
+  const change = (isOpen: boolean): void => set(isOpen ? { isFavSelectModalOpen: true } : closed);
+  const closed = { isFavSelectModalOpen: false, favSelectModalData: null, onFavSelectModalOpenChange: change };
+  const start = createModalSession(change);
+
+  return {
+    ...closed,
+    favSelectModalId: 0,
+    onOpenFavSelectModal: data => {
+      const { id, onOpenChange } = start();
+      set({
+        isFavSelectModalOpen: true,
+        favSelectModalId: id,
+        favSelectModalData: data,
+        onFavSelectModalOpenChange: onOpenChange,
+      });
+    },
+    onCloseFavSelectModal: () => set(closed),
+  };
+};

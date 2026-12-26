@@ -1,6 +1,7 @@
 import { afterEach, expect, it, vi } from "vitest";
 
-import { NativeAudioAdapter, type NativeAudioStateSnapshot } from "@/bridge/native-audio";
+import { NativeAudioAdapter, type NativeAudioStateSnapshot, type NativeQueueSnapshot } from "@/bridge/native-audio";
+import { PlayMode } from "@/common/constants/audio";
 
 const { handlers, invoke } = vi.hoisted(() => ({
   handlers: new Map<string, (event: { payload: unknown }) => void>(),
@@ -28,12 +29,149 @@ function state(timeline: number, currentTime: number): NativeAudioStateSnapshot 
   };
 }
 const send = (name: string, payload: unknown) => handlers.get("audio://" + name)!({ payload });
+const queueCalls = (): NativeQueueSnapshot[] =>
+  invoke.mock.calls.filter(([command]) => command === "audio_sync_queue").map(([, args]) => args.snapshot);
+
+async function localQueue(snap: NativeAudioStateSnapshot, sync = async () => {}) {
+  vi.resetModules();
+  vi.stubGlobal("__TAURI_INTERNALS__", {});
+  vi.stubGlobal("electron", { getStore: async () => undefined });
+  const list = ["a", "b", "c"].map(id => ({
+    id,
+    source: "local",
+    type: "audio",
+    title: id,
+    duration: 120,
+    audioUrl: `file:///${id}.flac`,
+  }));
+  localStorage.setItem("play-list-store", JSON.stringify({ version: 0, state: { list, playId: "a", nextId: "b" } }));
+  let timeline = snap.timeline;
+  invoke.mockImplementation(async (command, args) => {
+    if (command === "audio_get_state") return snap;
+    if (command === "audio_play") return { ...state(++timeline, 0), src: args.src };
+    if (command === "audio_sync_queue") return sync();
+  });
+  const { usePlayList } = await import("@/store/play-list");
+  await usePlayList.getState().init();
+  return usePlayList;
+}
 
 afterEach(() => {
   vi.unstubAllGlobals();
   vi.restoreAllMocks();
   handlers.clear();
   invoke.mockReset();
+  localStorage.removeItem("play-current-time");
+  localStorage.removeItem("play-list-store");
+  localStorage.removeItem("play-list-store-queue");
+});
+
+it("orders the initial full queue before coalesced cursor updates and sends [] for a clear", async () => {
+  const first = Promise.withResolvers<void>();
+  const store = await localQueue({ ...state(0, 0), src: "", isPlaying: false }, () => first.promise);
+  const player = store.getState();
+  expect(player.volume).toBe(0.5);
+  expect(queueCalls()).toHaveLength(1);
+  expect(queueCalls()[0].list?.map(track => track.id)).toEqual(["a", "b", "c"]);
+  expect(queueCalls()[0]).toMatchObject({ playId: "a", nextId: "b" });
+  await player.next();
+  await player.playListItem("c");
+  player.togglePlayMode();
+  player.setShouldKeepPagesOrderInRandomPlayMode(false);
+  await Promise.resolve();
+  expect(queueCalls()).toHaveLength(1);
+  first.resolve();
+  await vi.waitFor(() => expect(queueCalls()).toHaveLength(2));
+  expect(queueCalls()[1]).not.toHaveProperty("list");
+  expect(queueCalls()[1]).toMatchObject({
+    playId: "c",
+    nextId: undefined,
+    playMode: PlayMode.Random,
+    randomOffset: expect.any(Number),
+    shouldKeepPagesOrderInRandomPlayMode: false,
+  });
+  player.setVolume(0.2);
+  player.setRate(1.25);
+  await Promise.resolve();
+  expect(queueCalls()).toHaveLength(2);
+  await player.del("a");
+  await vi.waitFor(() => expect(queueCalls()[2]?.list?.map(track => track.id)).toEqual(["b", "c"]));
+  player.clear();
+  await vi.waitFor(() => expect(queueCalls()[3]?.list).toEqual([]));
+});
+
+it("resends a failed full snapshot with the latest selection before using lightweight updates", async () => {
+  const first = Promise.withResolvers<void>();
+  const sync = vi.fn(async () => {}).mockReturnValueOnce(first.promise);
+  const store = await localQueue({ ...state(0, 0), src: "", isPlaying: false }, sync);
+  await store.getState().next();
+  first.reject(new Error("IPC failed"));
+  await vi.waitFor(() => expect(queueCalls()).toHaveLength(2));
+  expect(queueCalls()[1].list).toHaveLength(3);
+  expect(queueCalls()[1].playId).toBe("b");
+  await store.getState().next();
+  await vi.waitFor(() => expect(queueCalls()).toHaveLength(3));
+  expect(queueCalls()[2].playId).toBe("c");
+  expect(queueCalls()[2]).not.toHaveProperty("list");
+});
+
+it("keeps WebDAV switches lightweight when the same metadata has missing optional tags", async () => {
+  vi.resetModules();
+  vi.stubGlobal("__TAURI_INTERNALS__", {});
+  vi.stubGlobal("electron", {
+    getStore: async () => undefined,
+    getWebDavTrackMetadata: async (_listId: string, id: string) => ({ title: id, duration: 120, hasCover: false }),
+  });
+  const list = ["one", "two"].map(id => ({
+    id,
+    title: id,
+    source: "webdav",
+    type: "audio",
+    webDavListId: "list",
+    duration: 120,
+  }));
+  localStorage.setItem("play-list-store", JSON.stringify({ version: 0, state: { list, playId: "one" } }));
+  invoke.mockImplementation(async (command, args) => {
+    if (command === "audio_get_state") return { ...state(0, 0), src: "", isPlaying: false };
+    if (command === "audio_play") return { ...state(1, 0), src: args.src };
+  });
+  const { usePlayList } = await import("@/store/play-list");
+  const player = usePlayList.getState();
+  await player.init();
+  await player.next();
+  await vi.waitFor(() => expect(usePlayList.getState().isPlaying).toBe(true));
+  expect(usePlayList.getState().list).toBe(player.list);
+  expect(queueCalls()).toHaveLength(2);
+  expect(queueCalls()[1].playId).toBe("two");
+  expect(queueCalls()[1]).not.toHaveProperty("list");
+});
+
+it.each([true, false])("adopts mini player controls and consumed nextId with a loaded decoder = %s", async loaded => {
+  localStorage.setItem("play-current-time", "35");
+  const snap = {
+    ...state(8, 40),
+    src: loaded ? "file:///b.flac" : "",
+    isPlaying: loaded,
+    playId: "b",
+    nextId: null,
+    queueReady: true,
+    playMode: PlayMode.Random,
+    randomOffset: 2,
+    volume: 0.7,
+    rate: 1.5,
+  };
+  const store = await localQueue(snap);
+  const { usePlayProgress } = await import("@/store/play-progress");
+  expect(usePlayProgress.getState().currentTime).toBe(loaded ? 40 : 35);
+  expect(store.getState()).toMatchObject({ playId: "b", nextId: undefined, isPlaying: loaded, volume: 0.7, rate: 1.5 });
+  expect(queueCalls()[0]).toMatchObject({ playId: "b", nextId: undefined, randomOffset: 2 });
+  expect(invoke).not.toHaveBeenCalledWith("store_get", { name: "playback-resume" });
+  send("track-changed", { ...snap, timeline: 9, playId: "c", nextId: "a", src: "file:///c.flac", currentTime: 3 });
+  await vi.waitFor(() => expect(queueCalls()).toHaveLength(2));
+  expect(queueCalls()[1]).toMatchObject({ playId: "c", nextId: "a" });
+  expect(queueCalls()[1]).not.toHaveProperty("list");
+  expect(usePlayProgress.getState().currentTime).toBe(3);
+  expect(invoke.mock.calls.some(([command]) => command === "audio_play")).toBe(false);
 });
 
 it.each(["empty", "already repaired"])("restores a native WebDAV resume record with an %s queue", async queue => {

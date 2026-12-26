@@ -109,27 +109,41 @@ impl StorageManager {
     }
 
     pub fn read_json(&self, name: &str) -> Result<Option<Value>, String> {
+        self.read_json_as(name)
+    }
+
+    pub(crate) fn read_json_as<T: serde::de::DeserializeOwned>(
+        &self,
+        name: &str,
+    ) -> Result<Option<T>, String> {
         let _guard = self.json_lock.lock();
         let path = self.json_path(name)?;
         if !path.is_file() {
             return Ok(None);
         }
-        let text = std::fs::read_to_string(&path).map_err(|e| e.to_string())?;
-        if text.trim().is_empty() {
-            return Ok(None);
-        }
-        match serde_json::from_str::<Value>(&text) {
-            Ok(v) => Ok(Some(v)),
+        let file = std::fs::File::open(path).map_err(|e| e.to_string())?;
+        match serde_json::from_reader(std::io::BufReader::new(file)) {
+            Ok(data) => Ok(Some(data)),
+            Err(err) if err.is_io() => Err(err.to_string()),
             Err(_) => Ok(None),
         }
     }
 
     pub fn write_json(&self, name: &str, value: &Value) -> Result<(), String> {
+        self.write_json_snapshot(name, || serde_json::to_vec_pretty(value))
+    }
+
+    /// Serialize in write order, but release any borrowed library data before disk I/O.
+    pub(crate) fn write_json_snapshot(
+        &self,
+        name: &str,
+        encode: impl FnOnce() -> serde_json::Result<Vec<u8>>,
+    ) -> Result<(), String> {
         let _guard = self.json_lock.lock();
         let path = self.json_path(name)?;
         let tmp = path.with_extension("json.tmp");
-        let text = serde_json::to_string_pretty(value).map_err(|e| e.to_string())?;
-        std::fs::write(&tmp, text).map_err(|e| e.to_string())?;
+        let bytes = encode().map_err(|e| e.to_string())?;
+        std::fs::write(&tmp, bytes).map_err(|e| e.to_string())?;
         std::fs::rename(&tmp, &path).map_err(|e| e.to_string())?;
         Ok(())
     }
@@ -286,17 +300,24 @@ impl StorageManager {
     }
 
     pub fn local_tracks(&self, dir: &str) -> Result<Option<Vec<LocalMusicItem>>, String> {
-        let json: Option<String> = self
-            .db
+        // Borrow SQLite's text while decoding instead of copying the whole
+        // directory JSON into another String.
+        self.db
             .lock()
             .query_row(
                 "SELECT tracks FROM local_music WHERE directory = ?1",
                 [dir],
-                |row| row.get(0),
+                |row| {
+                    let bytes = row.get_ref(0)?;
+                    Ok(bytes
+                        .as_str()
+                        .ok()
+                        .and_then(|text| serde_json::from_str(text).ok()))
+                },
             )
             .optional()
-            .map_err(|e| e.to_string())?;
-        Ok(json.and_then(|s| serde_json::from_str(&s).ok()))
+            .map(Option::flatten)
+            .map_err(|e| e.to_string())
     }
 
     pub fn save_local_tracks(&self, dir: &str, items: &[LocalMusicItem]) -> Result<(), String> {

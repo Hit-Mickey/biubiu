@@ -48,15 +48,13 @@ internal class MusicDocuments(private val context: Context) {
         return names
     }
     private data class Entry(val uri: Uri, val name: String, val size: Long, val time: Long)
-    private fun entries(root: Uri): List<Entry> {
+    private inline fun forEachEntry(root: Uri, visit: (Entry) -> Unit) {
         val children = DocumentsContract.buildChildDocumentsUriUsingTree(root, DocumentsContract.getTreeDocumentId(root))
-        val result = mutableListOf<Entry>()
         resolver.query(children, arrayOf(Doc.COLUMN_DOCUMENT_ID, Doc.COLUMN_DISPLAY_NAME, Doc.COLUMN_SIZE, Doc.COLUMN_LAST_MODIFIED),
             null, null, null)?.use { c ->
-            while (c.moveToNext()) result.add(Entry(DocumentsContract.buildDocumentUriUsingTree(root, c.getString(0)),
+            while (c.moveToNext()) visit(Entry(DocumentsContract.buildDocumentUriUsingTree(root, c.getString(0)),
                 c.getString(1) ?: continue, c.getLong(2), c.getLong(3)))
         } ?: error("无法访问本地音乐目录")
-        return result
     }
     private data class Tags(val title: String, val duration: Double, val artist: String = "", val album: String = "")
     private val tags = LruCache<String, Tags>(512)
@@ -80,28 +78,34 @@ internal class MusicDocuments(private val context: Context) {
         val wanted = ids?.let { a -> (0 until a.length()).mapTo(HashSet()) { a.getString(it) } }
         val result = mutableListOf<Map<String, Any>>()
         val md = MessageDigest.getInstance("MD5")
+        val grants = resolver.persistedUriPermissions.filter { it.isReadPermission }.associateBy { it.uri.toString() }
         for (i in 0 until dirs.length()) {
-            val root = resolver.persistedUriPermissions.firstOrNull {
-                it.isReadPermission && it.uri.toString() == dirs.getString(i)
-            }?.uri
+            if (wanted?.isEmpty() == true) break
+            val dir = dirs.getString(i)
+            val root = grants[dir]?.uri
             if (root == null) {
                 if (wanted == null) error("请重新授权本地音乐目录")
                 continue
             }
-            val files = try { entries(root) } catch (e: Exception) {
+            try {
+                forEachEntry(root) { entry ->
+                    val ext = entry.name.substringAfterLast('.', "").lowercase()
+                    if (ext !in audio) return@forEachEntry
+                    val path = entry.uri.toString()
+                    val id = java.math.BigInteger(1, md.digest(path.toByteArray())).toString(16).padStart(32, '0')
+                    if (wanted != null) {
+                        if (!wanted.remove(id)) return@forEachEntry
+                        result.add(mapOf("id" to id, "path" to path))
+                        if (wanted.isEmpty()) return result
+                    } else {
+                        val tag = readTags(entry)
+                        result.add(mapOf("id" to id, "path" to path, "dir" to dir, "title" to tag.title, "duration" to tag.duration,
+                            "filename" to entry.name, "artist" to tag.artist, "album" to tag.album,
+                            "format" to ext, "size" to entry.size, "createdAt" to entry.time, "modifiedAt" to entry.time))
+                    }
+                }
+            } catch (e: Exception) {
                 if (wanted == null) throw e
-                continue
-            }
-            for (entry in files) {
-                val ext = entry.name.substringAfterLast('.', "").lowercase()
-                if (ext !in audio) continue
-                val path = entry.uri.toString()
-                val id = java.math.BigInteger(1, md.digest(path.toByteArray())).toString(16).padStart(32, '0')
-                if (wanted != null && id !in wanted) continue
-                result.add(if (wanted != null) mapOf("id" to id, "path" to path)
-                else readTags(entry).let { tag -> mapOf("id" to id, "path" to path, "dir" to root.toString(), "title" to tag.title, "duration" to tag.duration,
-                    "filename" to entry.name, "artist" to tag.artist, "album" to tag.album,
-                    "format" to ext, "size" to entry.size, "createdAt" to entry.time, "modifiedAt" to entry.time) })
             }
         }
         return result
@@ -113,12 +117,20 @@ internal class MusicDocuments(private val context: Context) {
     fun delete(uri: Uri, dirs: JSONArray): Boolean {
         val root = tree(uri, true)
         require((0 until dirs.length()).any { dirs.getString(it) == root.toString() })
-        val item = entries(root).firstOrNull { it.uri == uri } ?: return false
-        return item.name.substringAfterLast('.', "").lowercase() in audio && DocumentsContract.deleteDocument(resolver, uri)
+        var audioFile = false
+        forEachEntry(root) { item ->
+            if (item.uri == uri) audioFile = item.name.substringAfterLast('.', "").lowercase() in audio
+        }
+        return audioFile && DocumentsContract.deleteDocument(resolver, uri)
     }
     fun lyrics(uri: Uri): List<String> {
-        val siblings = entries(tree(uri))
-        val stem = siblings.firstOrNull { it.uri == uri }?.name?.substringBeforeLast('.') ?: return emptyList()
+        var name: String? = null
+        val siblings = mutableListOf<Entry>()
+        forEachEntry(tree(uri)) { item ->
+            if (item.uri == uri) name = item.name
+            if (item.name.endsWith(".spl", true) || item.name.endsWith(".lrc", true)) siblings.add(item)
+        }
+        val stem = name?.substringBeforeLast('.') ?: return emptyList()
         return listOf("spl", "lrc").mapNotNull { ext ->
             siblings.firstOrNull { it.name.equals("$stem.$ext", ignoreCase = true) }?.uri?.toString()
         }

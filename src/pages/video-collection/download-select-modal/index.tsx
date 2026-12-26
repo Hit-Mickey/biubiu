@@ -6,8 +6,8 @@ import clx from "classnames";
 
 import { CollectionType } from "@/common/constants/collection";
 import { getAllFavMedia } from "@/common/utils/fav";
-import Image from "@/components/image";
-import ScrollContainer from "@/components/scroll-container";
+import { VirtualList } from "@/components/virtual-list";
+import DownloadThumbnail from "@/pages/download-list/thumbnail";
 import { getUserVideoArchivesList } from "@/service/user-video-archives-list";
 
 interface DownloadSelectModalProps {
@@ -18,143 +18,118 @@ interface DownloadSelectModalProps {
   onOpenChange: (isOpen: boolean) => void;
 }
 
-interface MediaData {
-  id: string;
-  type: "mv" | "audio";
-  bvid?: string;
-  sid?: number | string;
-  title: string;
-  cover: string;
-}
-
 const DownloadSelectModal = ({ type, outputFileType, mediaCount, isOpen, onOpenChange }: DownloadSelectModalProps) => {
   const { id } = useParams();
-  const [list, setList] = useState<MediaData[]>([]);
-  const [selectedIds, setSelectedIds] = useState<string[]>([]);
+  const [list, setList] = useState<MediaDownloadInfo[]>([]);
+  // 默认全选不复制整张列表。手动选择按行号区分重复媒体，并保留勾选顺序。
+  const [selected, setSelected] = useState<Set<number> | null>(null);
 
-  const getMedias = async () => {
-    if (type === CollectionType.Favorite) {
-      const res = await getAllFavMedia({
-        id: id!,
-      });
+  useEffect(() => {
+    setList([]);
+    setSelected(null);
+    if (!isOpen) return;
 
-      if (res?.length) {
-        const medias = res
-          .filter(item => (outputFileType === "video" ? item.type === "mv" : true))
-          .map((item, index) => ({
-            id: String(index),
-            type: item.type,
-            bvid: item.bvid,
-            sid: item.sid,
+    let active = true;
+    const getMedias = async () => {
+      if (type === CollectionType.Favorite) {
+        const medias = await getAllFavMedia({ id: id! });
+        if (!active) return;
+        const items = outputFileType === "video" ? medias.filter(item => item.type === "mv") : medias;
+        setList(
+          items.map(item => ({
+            outputFileType,
+            bvid: item.type === "mv" ? item.bvid : undefined,
+            sid: item.type === "audio" ? item.sid : undefined,
             title: item.title,
             cover: item.cover,
-          }));
-        setList(medias);
-        setSelectedIds(medias.map(item => item.id));
+          })),
+        );
+      } else {
+        const res = await getUserVideoArchivesList({ season_id: Number(id) });
+        if (!active || res.code !== 0) return;
+        setList(res.data.medias.map(({ bvid, title, cover }) => ({ outputFileType, bvid, title, cover })));
       }
-    } else {
-      const res = await getUserVideoArchivesList({
-        season_id: Number(id),
-      });
+    };
+    void getMedias();
+    return () => {
+      active = false;
+    };
+  }, [id, isOpen, type, mediaCount, outputFileType]);
 
-      if (res.code === 0) {
-        const medias = res.data.medias.map((item, index) => ({
-          id: String(index),
-          type: "mv" as const,
-          bvid: item.bvid,
-          title: item.title,
-          cover: item.cover,
-        }));
-        setList(medias);
-        setSelectedIds(medias.map(item => item.id));
-      }
-    }
+  const select = (index: number, checked: boolean) => {
+    setSelected(prev => {
+      const next = new Set(prev ?? list.keys());
+      if (checked) next.add(index);
+      else next.delete(index);
+      return next;
+    });
   };
 
   const handleDownload = async () => {
-    if (selectedIds.length) {
-      await window.electron.addMediaDownloadTaskList(
-        selectedIds.map(id => {
-          const media = list.find(item => item.id === id);
-          return {
-            outputFileType,
-            bvid: media?.bvid,
-            sid: media?.sid,
-            title: media?.title as string,
-            cover: media?.cover,
-          };
-        }),
-      );
-
-      onOpenChange(false);
-      addToast({
-        title: "下载任务已添加",
-        color: "success",
-      });
-    }
+    const tasks = selected ? Array.from(selected, index => list[index]) : list;
+    if (!tasks.length) return;
+    await window.electron.addMediaDownloadTaskList(tasks);
+    onOpenChange(false);
+    addToast({
+      title: "下载任务已添加",
+      color: "success",
+    });
   };
-
-  useEffect(() => {
-    if (isOpen) {
-      getMedias();
-    }
-  }, [isOpen, type, mediaCount]);
 
   return (
     <Modal radius="md" disableAnimation scrollBehavior="inside" isOpen={isOpen} onOpenChange={onOpenChange}>
       <ModalContent>
         <ModalHeader>选择要下载的{outputFileType === "audio" ? "音频" : "视频"}</ModalHeader>
-        <ModalBody className="px-0">
-          <ScrollContainer className="px-4">
-            {list.map(item => {
-              const isSelected = selectedIds.includes(item.id);
+        <ModalBody className="min-h-0 px-0 pb-0">
+          {/* 48px 封面、上下各 8px 内边距及 1px 边框，末行间距沿用弹窗底部的 8px。 */}
+          <VirtualList
+            className="min-h-0 px-4"
+            data={list}
+            itemHeight={74}
+            overscan={3}
+            renderItem={(item, { index }) => {
+              const isSelected = selected?.has(index) ?? true;
 
               return (
                 <div
                   aria-label={item.title}
-                  key={item.id}
-                  onClick={() => {
-                    if (isSelected) {
-                      setSelectedIds(prev => prev.filter(id => id !== item.id));
-                    } else {
-                      setSelectedIds(prev => [...prev, item.id]);
-                    }
-                  }}
+                  onClick={() => select(index, !isSelected)}
                   className={clx(
-                    "rounded-medium hover:bg-content2 border-content2 flex w-full cursor-default items-center justify-between border-1 px-4 py-2 not-last:mb-2",
+                    "rounded-medium hover:bg-content2 border-content2 flex w-full cursor-default items-center justify-between border-1 px-4 py-2",
                     {
                       "border-primary": isSelected,
                     },
                   )}
                 >
                   <div className="flex min-w-0 flex-1 items-center">
-                    <Image
-                      radius="md"
+                    <DownloadThumbnail
+                      key={item.cover}
                       src={item.cover}
                       alt={item.title}
                       className="h-12 w-12 flex-none"
-                      params="672w_378h_1c.avif"
                     />
                     <span className="ml-2 min-w-0 flex-1 truncate">{item.title}</span>
                   </div>
-                  <Checkbox color="primary" disableAnimation isSelected={isSelected} className="ml-2" />
+                  <Checkbox
+                    color="primary"
+                    disableAnimation
+                    aria-label={item.title}
+                    isSelected={isSelected}
+                    className="ml-2"
+                    onClick={event => event.stopPropagation()}
+                    onValueChange={checked => select(index, checked)}
+                  />
                 </div>
               );
-            })}
-          </ScrollContainer>
+            }}
+          />
         </ModalBody>
         <ModalFooter>
           <Checkbox
             color="primary"
             disableAnimation
-            isSelected={selectedIds.length === list.length}
-            onValueChange={checked => {
-              if (checked) {
-                setSelectedIds(list.map(item => item.id));
-              } else {
-                setSelectedIds([]);
-              }
-            }}
+            isSelected={selected === null || selected.size === list.length}
+            onValueChange={checked => setSelected(checked ? null : new Set())}
             className="mr-2"
           >
             全选

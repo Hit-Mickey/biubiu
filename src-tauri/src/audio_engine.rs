@@ -49,6 +49,11 @@ pub struct NativeAudioStateSnapshot {
     pub looping: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub play_id: Option<String>,
+    pub next_id: Option<String>,
+    #[serde(default)]
+    pub queue_ready: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub random_offset: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -97,7 +102,9 @@ pub struct NativeQueueTrack {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct NativeQueueSnapshot {
-    pub list: Vec<NativeQueueTrack>,
+    // Missing means a cursor/mode update, while [] explicitly replaces the queue.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub list: Option<Vec<NativeQueueTrack>>,
     pub play_id: Option<String>,
     pub next_id: Option<String>,
     pub random_offset: Option<usize>,
@@ -106,16 +113,39 @@ pub struct NativeQueueSnapshot {
 }
 
 impl NativeQueueSnapshot {
+    fn tracks(&self) -> &[NativeQueueTrack] {
+        self.list.as_deref().unwrap_or_default()
+    }
+
+    fn clears_resume(&self) -> bool {
+        // Backup restore coalesces clear + replace into a nonempty, unselected queue.
+        self.list
+            .as_ref()
+            .is_some_and(|list| list.is_empty() || self.play_id.is_none())
+    }
+
+    fn apply(&mut self, mut update: Self) -> bool {
+        if update.list.is_none() {
+            if self.list.is_none() {
+                return false;
+            }
+            update.list = self.list.take();
+        }
+        *self = update;
+        true
+    }
+
     fn next_index(&mut self, cur_idx: usize) -> usize {
-        if self.play_mode == PLAY_MODE_RANDOM && self.list.len() > 1 {
-            let cur = &self.list[cur_idx];
+        let length = self.tracks().len();
+        if self.play_mode == PLAY_MODE_RANDOM && length > 1 {
+            let cur = &self.tracks()[cur_idx];
             let mut chosen = None;
             if self.should_keep_pages_order_in_random_play_mode {
                 if let (Some(bvid), Some(p), Some(total)) =
                     (cur.bvid.as_deref(), cur.page_index, cur.total_page)
                 {
                     if p < total {
-                        chosen = self.list.iter().position(|t| {
+                        chosen = self.tracks().iter().position(|t| {
                             t.bvid.as_deref() == Some(bvid) && t.page_index == Some(p + 1)
                         });
                     }
@@ -123,39 +153,38 @@ impl NativeQueueSnapshot {
             }
             chosen.unwrap_or_else(|| {
                 let seed = chrono::Utc::now().timestamp_subsec_nanos() as usize;
-                let length = self.list.len();
                 let offset = *self
                     .random_offset
                     .get_or_insert_with(|| 1 + (seed % (length - 1)));
                 let offset = offset.clamp(1, length - 1);
-                (cur_idx + offset) % self.list.len()
+                (cur_idx + offset) % length
             })
         } else {
-            (cur_idx + 1) % self.list.len()
+            (cur_idx + 1) % length
         }
     }
 
     fn upcoming(&mut self) -> Option<&NativeQueueTrack> {
-        if self.play_mode == PLAY_MODE_SINGLE || self.list.len() < 2 {
+        if self.play_mode == PLAY_MODE_SINGLE || self.tracks().len() < 2 {
             return None;
         }
         let current = self.play_id.as_ref()?;
-        let index = self.list.iter().position(|item| &item.id == current)?;
-        if self.play_mode == PLAY_MODE_SEQUENCE && index + 1 == self.list.len() {
+        let index = self.tracks().iter().position(|item| &item.id == current)?;
+        if self.play_mode == PLAY_MODE_SEQUENCE && index + 1 == self.tracks().len() {
             return None;
         }
         if let Some(id) = self.next_id.as_ref() {
-            return self.list.iter().find(|item| &item.id == id);
+            return self.tracks().iter().find(|item| &item.id == id);
         }
         let next = self.next_index(index);
-        self.list.get(next)
+        self.tracks().get(next)
     }
 }
 
 impl Default for NativeQueueSnapshot {
     fn default() -> Self {
         Self {
-            list: Vec::new(),
+            list: None,
             play_id: None,
             next_id: None,
             random_offset: None,
@@ -465,7 +494,7 @@ impl AudioEngineHandle {
         let cur_item = q
             .play_id
             .as_deref()
-            .and_then(|id| q.list.iter().find(|t| t.id == id));
+            .and_then(|id| q.tracks().iter().find(|t| t.id == id));
         let title = meta
             .title
             .or_else(|| cur_item.map(|i| i.page_title.clone().unwrap_or_else(|| i.title.clone())));
@@ -498,11 +527,14 @@ impl AudioEngineHandle {
             rate: self.core.rate(),
             looping: self.core.looping.load(Ordering::Relaxed),
             play_id: q.play_id.clone().or(meta.play_id),
+            next_id: q.next_id.clone(),
+            queue_ready: q.list.is_some(),
+            random_offset: q.random_offset,
             title,
             artist,
             cover,
             play_mode: Some(q.play_mode),
-            is_single: Some(q.list.len() == 1),
+            is_single: Some(q.tracks().len() == 1),
         }
     }
 
@@ -539,17 +571,21 @@ impl AudioEngineHandle {
     }
 
     pub fn sync_queue(&self, snapshot: NativeQueueSnapshot) {
-        let looping = snapshot.play_mode == PLAY_MODE_SINGLE;
-        self.core.looping.store(looping, Ordering::Relaxed);
-        if snapshot.list.is_empty() {
-            let _ = self.storage.clear_json("playback-resume");
-        }
+        let clear = snapshot.clears_resume();
         {
             let mut queue = self.queue.write();
-            if queue.play_id != snapshot.play_id {
-                self.lyrics.retain_track(snapshot.play_id.as_deref());
+            let changed = queue.play_id != snapshot.play_id;
+            if !queue.apply(snapshot) {
+                return;
             }
-            *queue = snapshot;
+            if changed {
+                self.lyrics.retain_track(queue.play_id.as_deref());
+            }
+            self.set_loop(queue.play_mode == PLAY_MODE_SINGLE);
+        }
+        if clear {
+            *self.metadata.write() = NativeTrackMetadata::default();
+            let _ = self.storage.clear_json("playback-resume");
         }
         self.next_prepared.store(false, Ordering::Release);
         // Queue hydration restores the song and position without opening mpv.
@@ -610,7 +646,7 @@ impl AudioEngineHandle {
     pub fn current_track(&self) -> Option<NativeQueueTrack> {
         let queue = self.queue.read();
         queue
-            .list
+            .tracks()
             .iter()
             .find(|t| Some(&t.id) == queue.play_id.as_ref())
             .cloned()
@@ -621,7 +657,7 @@ impl AudioEngineHandle {
         if snap.src.is_empty() {
             return;
         }
-        let mut data = serde_json::json!({ "playId": snap.play_id, "position": snap.current_time,
+        let mut data = serde_json::json!({ "playId": snap.play_id, "nextId": snap.next_id, "position": snap.current_time,
             "volume": snap.volume, "isMuted": snap.muted, "playMode": snap.play_mode, "rate": snap.rate });
         // Queue IPC can lag a track switch. The logical source identifies the
         // actual decoder even if the WebView queue is gone on the next launch.
@@ -991,15 +1027,15 @@ impl AudioEngineHandle {
         // Main WebView is destroyed: advance queue natively in Rust!
         let should_stop = {
             let q = self.queue.read();
-            if q.list.is_empty() {
+            if q.tracks().is_empty() {
                 true
             } else if q.play_mode == PLAY_MODE_SEQUENCE {
                 let idx = q
                     .play_id
                     .as_deref()
-                    .and_then(|id| q.list.iter().position(|t| t.id == id))
+                    .and_then(|id| q.tracks().iter().position(|t| t.id == id))
                     .unwrap_or(0);
-                idx + 1 >= q.list.len()
+                idx + 1 >= q.tracks().len()
             } else {
                 false
             }
@@ -1016,7 +1052,7 @@ impl AudioEngineHandle {
     fn autonomous_next(self: &Arc<Self>) {
         let target_track = {
             let mut q = self.queue.write();
-            if q.list.is_empty() {
+            if q.tracks().is_empty() {
                 return;
             }
             if let Some(next_id) = q.next_id.take() {
@@ -1025,15 +1061,15 @@ impl AudioEngineHandle {
                 let cur_idx = q
                     .play_id
                     .as_deref()
-                    .and_then(|id| q.list.iter().position(|t| t.id == id))
+                    .and_then(|id| q.tracks().iter().position(|t| t.id == id))
                     .unwrap_or(0);
                 let next_idx = q.next_index(cur_idx);
-                q.play_id = Some(q.list[next_idx].id.clone());
+                q.play_id = Some(q.tracks()[next_idx].id.clone());
             }
             q.random_offset = None;
             q.play_id
                 .as_deref()
-                .and_then(|id| q.list.iter().find(|t| t.id == id))
+                .and_then(|id| q.tracks().iter().find(|t| t.id == id))
                 .cloned()
         };
         if let Some(track) = target_track {
@@ -1044,18 +1080,18 @@ impl AudioEngineHandle {
     fn autonomous_prev(self: &Arc<Self>) {
         let target_track = {
             let mut q = self.queue.write();
-            if q.list.is_empty() {
+            if q.tracks().is_empty() {
                 return;
             }
             let cur_idx = q
                 .play_id
                 .as_deref()
-                .and_then(|id| q.list.iter().position(|t| t.id == id))
+                .and_then(|id| q.tracks().iter().position(|t| t.id == id))
                 .unwrap_or(0);
-            let prev_idx = (cur_idx + q.list.len() - 1) % q.list.len();
+            let prev_idx = (cur_idx + q.tracks().len() - 1) % q.tracks().len();
             q.random_offset = None;
-            q.play_id = Some(q.list[prev_idx].id.clone());
-            Some(q.list[prev_idx].clone())
+            q.play_id = Some(q.tracks()[prev_idx].id.clone());
+            Some(q.tracks()[prev_idx].clone())
         };
         if let Some(track) = target_track {
             self.spawn_autonomous_track_play(track);
@@ -1067,7 +1103,7 @@ impl AudioEngineHandle {
             let q = self.queue.read();
             q.play_id
                 .as_deref()
-                .and_then(|id| q.list.iter().find(|t| t.id == id))
+                .and_then(|id| q.tracks().iter().find(|t| t.id == id))
                 .cloned()
         };
         if let Some(t) = track {
@@ -1616,6 +1652,73 @@ fn create_hidden_message_hwnd() -> Option<*mut std::ffi::c_void> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cursor_updates_keep_the_queue_and_consume_next_without_copying_tracks() {
+        let mut queue = NativeQueueSnapshot::default();
+        let cursor = || {
+            serde_json::from_value::<NativeQueueSnapshot>(serde_json::json!({
+                "playId":"b", "playMode":PLAY_MODE_RANDOM, "randomOffset":1,
+                "shouldKeepPagesOrderInRandomPlayMode":false
+            }))
+            .unwrap()
+        };
+        assert!(!queue.apply(cursor()));
+        assert!(queue.list.is_none());
+        assert!(queue.apply(
+            serde_json::from_value(serde_json::json!({
+                "list":[
+                    {"id":"a","type":"audio","title":"A","source":"local","audioUrl":"file:///a"},
+                    {"id":"b","type":"audio","title":"B","source":"webdav","webDavListId":"remote"}
+                ],
+                "playId":"a","nextId":"b","playMode":PLAY_MODE_LOOP,
+                "shouldKeepPagesOrderInRandomPlayMode":true
+            }))
+            .unwrap()
+        ));
+        let allocation = queue.tracks().as_ptr();
+        assert!(queue.apply(cursor()));
+        assert_eq!(queue.tracks().as_ptr(), allocation);
+        assert_eq!(queue.play_id.as_deref(), Some("b"));
+        assert_eq!(queue.next_id, None);
+        assert_eq!(queue.play_mode, PLAY_MODE_RANDOM);
+        assert!(!queue.should_keep_pages_order_in_random_play_mode);
+        assert_eq!(queue.random_offset, Some(1));
+        assert_eq!(
+            queue.upcoming().unwrap().audio_url.as_deref(),
+            Some("file:///a")
+        );
+
+        assert!(queue.apply(
+            serde_json::from_value(serde_json::json!({
+                "list":[], "playMode":PLAY_MODE_LOOP, "shouldKeepPagesOrderInRandomPlayMode":true
+            }))
+            .unwrap()
+        ));
+        assert!(queue.tracks().is_empty());
+        assert!(queue.list.is_some());
+        assert_eq!(queue.play_id, None);
+        assert_eq!(queue.random_offset, None);
+        assert!(queue.upcoming().is_none());
+    }
+
+    #[test]
+    fn unselected_backup_replaces_the_resume_record_but_controls_do_not() {
+        let mut update = NativeQueueSnapshot::default();
+        assert!(!update.clears_resume());
+        update.list = Some(Vec::new());
+        assert!(update.clears_resume());
+        update.list = Some(
+            serde_json::from_value(serde_json::json!([
+                {"id":"restored", "type":"audio", "title":"Restored"}
+            ]))
+            .unwrap(),
+        );
+        assert!(update.clears_resume());
+        update.play_id = Some("restored".into());
+        assert!(!update.clears_resume());
+    }
+
     #[test]
     fn prefetch_follows_the_real_queue_and_never_changes_play_id() {
         let mut queue: NativeQueueSnapshot = serde_json::from_value(serde_json::json!({

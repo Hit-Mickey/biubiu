@@ -3,7 +3,7 @@ use std::time::Duration;
 
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
-use tauri::{AppHandle, Emitter, Manager, WebviewUrl, WebviewWindowBuilder};
+use tauri::{AppHandle, Emitter, Manager, WebviewUrl, WebviewWindow, WebviewWindowBuilder};
 use tokio_util::sync::CancellationToken;
 
 use crate::state::AppState;
@@ -58,12 +58,58 @@ pub struct DesktopLyricLine {
     pub romanization: Option<String>,
 }
 
+/// One centered toolbar or text row, in logical pixels.
+#[derive(Debug, Clone, Copy, Deserialize)]
+pub struct OverlayBand {
+    width: f64,
+    top: f64,
+    bottom: f64,
+}
+
+impl OverlayBand {
+    fn contains(&self, dx: f64, y: f64) -> bool {
+        dx.abs() <= self.width / 2.0 + 4.0 && (self.top..self.bottom).contains(&y)
+    }
+}
+
+fn accepts_pointer(
+    bands: &[OverlayBand],
+    dx: f64,
+    y: f64,
+    locked: bool,
+    inline_unlock: bool,
+) -> bool {
+    if locked {
+        return inline_unlock
+            && bands
+                .first()
+                .is_some_and(|bar| bar.contains(dx, y) && dx.abs() <= 54.0);
+    }
+    bands.is_empty() || bands.iter().any(|band| band.contains(dx, y))
+}
+
+fn measured_height(bands: &[OverlayBand]) -> Option<f64> {
+    if !(1..=4).contains(&bands.len())
+        || bands.iter().any(|b| {
+            !(0.0..=1024.0).contains(&b.width)
+                || b.width == 0.0
+                || !(0.0..b.bottom).contains(&b.top)
+                || b.bottom > 256.0
+        })
+    {
+        return None;
+    }
+    // Keep just enough room for the bottom shadow.
+    Some(bands.iter().map(|b| b.bottom).fold(0.0, f64::max).ceil() + 4.0)
+}
+
 struct InnerState {
     open: bool,
     locked: bool,
     appearance: DesktopLyricsAppearance,
     last_line: Option<DesktopLyricLine>,
     hover_cancel: Option<CancellationToken>,
+    bands: Vec<OverlayBand>,
 }
 
 pub struct DesktopLyricsManager {
@@ -82,6 +128,7 @@ impl DesktopLyricsManager {
                 appearance,
                 last_line: None,
                 hover_cancel: None,
+                bands: Vec::new(),
             }),
         })
     }
@@ -114,6 +161,7 @@ impl DesktopLyricsManager {
             let was_active = g.open || g.locked;
             g.open = false;
             g.locked = false;
+            g.bands.clear();
             was_active
         };
         if changed {
@@ -182,7 +230,7 @@ impl DesktopLyricsManager {
 
         let app_build = app.clone();
         let init_script = state.runtime_init_script("desktop-lyrics");
-        let height = overlay_height(self.inner.lock().appearance.font_size);
+        let height = initial_height(self.inner.lock().appearance.font_size);
         tokio::task::spawn_blocking(move || {
             let (x, y, width) = compute_overlay_geometry(&app_build, height);
             WebviewWindowBuilder::new(
@@ -209,22 +257,16 @@ impl DesktopLyricsManager {
         .map_err(|e| format!("创建桌面歌词窗口任务失败: {e}"))??;
 
         let cancel = CancellationToken::new();
-        let (cached_line, height_changed) = {
+        let cached_line = {
             let mut g = self.inner.lock();
             if let Some(old) = g.hover_cancel.replace(cancel.clone()) {
                 old.cancel();
             }
             g.open = true;
             g.locked = false;
-            (
-                g.last_line.clone(),
-                height != overlay_height(g.appearance.font_size),
-            )
+            g.last_line.clone()
         };
 
-        if height_changed {
-            self.sync_overlay_height(app);
-        }
         self.emit_state(app);
         self.spawn_hover_watcher(app.clone(), cancel);
 
@@ -259,25 +301,12 @@ impl DesktopLyricsManager {
         Ok(())
     }
 
-    pub fn set_unlock_hovered(&self, app: &AppHandle, hovered: bool) {
-        let active_locked = {
-            let g = self.inner.lock();
-            Self::inline_unlock() && g.open && g.locked
-        };
-        if !active_locked {
-            return;
-        }
-        if let Some(win) = app.get_webview_window("desktop-lyrics") {
-            let _ = win.set_ignore_cursor_events(!hovered);
-        }
-    }
-
     pub fn set_appearance(
         self: &Arc<Self>,
         app: &AppHandle,
         patch: DesktopLyricsAppearancePatch,
     ) -> Result<(), String> {
-        let height_changed = {
+        {
             let mut g = self.inner.lock();
             let next = normalize_appearance(patch, &g.appearance);
             if next == g.appearance {
@@ -285,31 +314,24 @@ impl DesktopLyricsManager {
             }
             let val = serde_json::to_value(&next).map_err(|e| e.to_string())?;
             self.storage.write_json("desktop-lyrics", &val)?;
-            let changed = overlay_height(g.appearance.font_size) != overlay_height(next.font_size);
             g.appearance = next;
-            changed
-        };
-        if height_changed {
-            self.sync_overlay_height(app);
         }
         self.emit_state(app);
         Ok(())
     }
 
-    fn sync_overlay_height(self: &Arc<Self>, app: &AppHandle) {
-        let Some(win) = app.get_webview_window("desktop-lyrics") else {
+    pub fn set_layout(&self, win: &WebviewWindow, bands: Vec<OverlayBand>) {
+        let Some(height) = measured_height(&bands) else {
             return;
         };
-        let manager = self.clone();
-        let _ = app.run_on_main_thread(move || {
-            let height = overlay_height(manager.inner.lock().appearance.font_size);
-            let (Ok(size), Ok(scale)) = (win.inner_size(), win.scale_factor()) else {
-                return;
-            };
-            let pixels = (height * scale).round() as u32;
-            if size.height == pixels {
-                return;
-            }
+        self.inner.lock().bands = bands;
+        let (Ok(size), Ok(scale)) = (win.inner_size(), win.scale_factor()) else {
+            return;
+        };
+        let pixels = (height * scale).ceil() as u32;
+        if size.height != pixels {
+            // Anchor the toolbar and first line. Only move up when a new row
+            // would extend beyond the monitor's usable area.
             let position = win.outer_position().ok();
             if win
                 .set_size(tauri::PhysicalSize::new(size.width, pixels))
@@ -317,14 +339,16 @@ impl DesktopLyricsManager {
             {
                 return;
             }
-            if let Some(mut pos) = position {
-                pos.y += size.height as i32 - pixels as i32;
-                if let Ok(Some(monitor)) = win.current_monitor() {
-                    pos.y = pos.y.max(monitor.work_area().position.y);
+            if let (Some(mut pos), Ok(Some(monitor))) = (position, win.current_monitor()) {
+                let area = monitor.work_area();
+                let max_y = area.position.y + area.size.height.saturating_sub(pixels) as i32;
+                let y = pos.y.clamp(area.position.y, max_y);
+                if y != pos.y {
+                    pos.y = y;
+                    let _ = win.set_position(pos);
                 }
-                let _ = win.set_position(pos);
             }
-        });
+        }
     }
 
     pub fn show_line(&self, app: &AppHandle, line: DesktopLyricLine) {
@@ -342,8 +366,9 @@ impl DesktopLyricsManager {
         let mgr = self.clone();
         tauri::async_runtime::spawn(async move {
             let mut prev_hovered: Option<bool> = None;
-            let mut prev_ignore: Option<bool> = None;
+            let mut prev_ignore = None;
             let mut ticker = tokio::time::interval(Duration::from_millis(70));
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
             loop {
                 tokio::select! {
@@ -354,7 +379,6 @@ impl DesktopLyricsManager {
                 let Some(win) = app.get_webview_window("desktop-lyrics") else {
                     break;
                 };
-                let visible = win.is_visible().unwrap_or(false);
                 let Ok(cursor) = app.cursor_position() else {
                     continue;
                 };
@@ -364,42 +388,48 @@ impl DesktopLyricsManager {
                 let Ok(size) = win.outer_size() else {
                     continue;
                 };
-                let scale = win.scale_factor().unwrap_or(1.0);
-
                 let px = pos.x as f64;
                 let py = pos.y as f64;
                 let pw = size.width as f64;
                 let ph = size.height as f64;
-                let hovered = visible
-                    && cursor.x >= px
+                let hovered = cursor.x >= px
                     && cursor.x < px + pw
                     && cursor.y >= py
-                    && cursor.y < py + ph;
+                    && cursor.y < py + ph
+                    && win.is_visible().unwrap_or(false);
 
                 if Some(hovered) != prev_hovered {
                     prev_hovered = Some(hovered);
                     let _ = app.emit_to("desktop-lyrics", "desktop-lyrics://hover", hovered);
                 }
 
-                let (open, locked) = {
-                    let g = mgr.inner.lock();
-                    (g.open, g.locked)
-                };
-                if open && locked && Self::inline_unlock() {
-                    let logical_x = (cursor.x - px) / scale;
-                    let logical_y = (cursor.y - py) / scale;
-                    let logical_w = pw / scale;
-                    let center_x = logical_w / 2.0;
-                    let in_unlock_zone = hovered
-                        && (logical_x - center_x).abs() <= 54.0
-                        && (0.0..=38.0).contains(&logical_y);
-                    let should_ignore = !in_unlock_zone;
-                    if Some(should_ignore) != prev_ignore {
-                        prev_ignore = Some(should_ignore);
-                        let _ = win.set_ignore_cursor_events(should_ignore);
-                    }
+                let scale = if hovered {
+                    win.scale_factor().unwrap_or(1.0)
                 } else {
-                    prev_ignore = None;
+                    1.0
+                };
+                let (locked, ignore) = {
+                    let g = mgr.inner.lock();
+                    if !g.open {
+                        break;
+                    }
+                    let ignore = if hovered {
+                        !accepts_pointer(
+                            &g.bands,
+                            (cursor.x - px - pw / 2.0) / scale,
+                            (cursor.y - py) / scale,
+                            g.locked,
+                            Self::inline_unlock(),
+                        )
+                    } else {
+                        g.locked
+                    };
+                    (g.locked, ignore)
+                };
+                if prev_ignore != Some((locked, ignore))
+                    && win.set_ignore_cursor_events(ignore).is_ok()
+                {
+                    prev_ignore = Some((locked, ignore));
                 }
             }
         });
@@ -439,9 +469,8 @@ fn load_saved_appearance(storage: &StorageManager) -> DesktopLyricsAppearance {
     normalize_appearance(patch, &DesktopLyricsAppearance::default())
 }
 
-fn overlay_height(font_size: u32) -> f64 {
-    // Reserve the toolbar and three 1.25em rows so a romanization can appear without moving the lyrics.
-    (40.0 + 3.0 * 1.25 * f64::from(font_size)).ceil().max(144.0)
+fn initial_height(font_size: u32) -> f64 {
+    (42.0 + 1.25 * f64::from(font_size)).ceil()
 }
 
 fn compute_overlay_geometry(app: &AppHandle, height: f64) -> (f64, f64, f64) {
@@ -472,12 +501,51 @@ mod tests {
     use super::*;
 
     #[test]
-    fn overlay_fits_three_equal_sized_rows_at_every_supported_font_size() {
-        assert_eq!(overlay_height(DEFAULT_FONT_SIZE), 144.0);
+    fn overlay_fits_only_the_visible_rows_at_every_supported_font_size() {
+        assert_eq!(initial_height(DEFAULT_FONT_SIZE), 75.0);
         for size in ALLOWED_FONT_SIZES {
-            let lyrics = 3.0 * f64::from(size) * 1.25;
-            assert!(overlay_height(size) >= 38.0 + lyrics);
+            let mut bands = vec![OverlayBand {
+                width: 360.0,
+                top: 4.0,
+                bottom: 34.0,
+            }];
+            assert_eq!(measured_height(&bands), Some(38.0));
+            for i in 0..3 {
+                let line = f64::from(size) * 1.25;
+                let top = 38.0 + f64::from(i) * line;
+                bands.push(OverlayBand {
+                    width: 120.0,
+                    top,
+                    bottom: top + line,
+                });
+                assert_eq!(measured_height(&bands), Some((top + line).ceil() + 4.0));
+            }
         }
+        assert_eq!(measured_height(&[]), None);
+    }
+
+    #[test]
+    fn transparent_margins_are_not_drag_targets_and_lock_only_allows_unlock() {
+        let bands = [
+            OverlayBand {
+                width: 352.0,
+                top: 4.0,
+                bottom: 34.0,
+            },
+            OverlayBand {
+                width: 110.0,
+                top: 38.0,
+                bottom: 70.5,
+            },
+        ];
+        assert!(accepts_pointer(&bands, -130.0, 18.0, false, true));
+        assert!(accepts_pointer(&bands, 40.0, 50.0, false, true));
+        for (x, y) in [(0.0, 36.0), (62.0, 49.0), (0.0, 72.0), (0.0, 135.0)] {
+            assert!(!accepts_pointer(&bands, x, y, false, true));
+        }
+        assert!(!accepts_pointer(&bands, 0.0, 45.0, true, true));
+        assert!(!accepts_pointer(&bands, 0.0, 12.0, true, false));
+        assert!(accepts_pointer(&bands, 0.0, 12.0, true, true));
     }
 
     #[test]

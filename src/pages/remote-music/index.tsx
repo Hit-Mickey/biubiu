@@ -11,7 +11,7 @@ import {
   RiSearchLine,
   RiSettings3Line,
 } from "@remixicon/react";
-import { useLocalStorageState, useRequest } from "ahooks";
+import { useLocalStorageState } from "ahooks";
 
 import type { WebDavList, WebDavTrack } from "@shared/webdav";
 
@@ -32,6 +32,7 @@ import { webDavPlayItem } from "@/store/webdav-queue";
 import WebDavListEditor from "./list-editor";
 import WebDavPreferencesModal from "./preferences";
 import { RemoteTrackRow, RemoteTracksHeader } from "./tracks";
+import { useRemoteLibrary } from "./use-library";
 import { webDavErrorMessage } from "./utils";
 
 const RowHeight = detectPlatform() === "android" ? 64 : 44;
@@ -42,8 +43,7 @@ function notifyError(error: unknown) {
 
 const RemoteMusicPage = () => {
   const scrollRef = useRef<ScrollRefObject | null>(null);
-  const { data, error, refresh } = useRequest(() => window.electron.getWebDavLibrary());
-  const [listId, setListId] = useState<string>();
+  const { data, error, refresh, selectList } = useRemoteLibrary();
   const [editor, setEditor] = useState<{ list?: WebDavList }>();
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [keyword, setKeyword] = useState("");
@@ -55,12 +55,11 @@ const RemoteMusicPage = () => {
   const openConfirm = useModalStore(state => state.onOpenConfirmModal);
   const currentPlayItem = usePlayList(state => state.getPlayItem());
 
-  useEffect(() => window.electron.onWebDavChange(refresh), [refresh]);
   useEffect(() => {
     if (data) syncWebDavQueue(data.lists);
   }, [data]);
 
-  const list = data?.lists.find(item => item.id === listId) ?? data?.lists[0];
+  const list = data?.lists.find(item => item.id === data.selectedId);
   const listSort = (list && sortOrders?.[list.id]) || defaultSort;
   const { android, showTools, toggle } = useLibraryTools("管理远程列表");
   const filtered = useMemo(() => {
@@ -90,7 +89,7 @@ const RemoteMusicPage = () => {
   }, [currentPlayItem, filtered, list?.id]);
 
   const chooseList = (id: string | undefined) => {
-    setListId(id);
+    selectList(id);
     setKeyword("");
     setSelectedIds([]);
     setSelecting(false);
@@ -127,16 +126,15 @@ const RemoteMusicPage = () => {
 
   const deleteList = () => {
     if (!list) return;
+    const { id } = list;
     openConfirm({
       title: `移除列表「${list.name}」`,
       confirmText: "移除",
       type: "warning",
       onConfirm: async () => {
         try {
-          await window.electron.deleteWebDavList(list.id);
-          setSortOrders(previous =>
-            Object.fromEntries(Object.entries(previous ?? {}).filter(([id]) => id !== list.id)),
-          );
+          await window.electron.deleteWebDavList(id);
+          setSortOrders(previous => Object.fromEntries(Object.entries(previous ?? {}).filter(([key]) => key !== id)));
           chooseList(undefined);
           return true;
         } catch (error) {
@@ -149,6 +147,8 @@ const RemoteMusicPage = () => {
 
   const removeTracks = (tracks: WebDavTrack[]) => {
     if (!list || !tracks.length) return;
+    const { id: listId } = list;
+    const trackIds = tracks.map(track => track.id);
     const deleteFiles = list.removeRemoteFiles;
     openConfirm({
       title: deleteFiles ? "删除 WebDAV 文件" : "从列表移除歌曲",
@@ -159,11 +159,7 @@ const RemoteMusicPage = () => {
       type: deleteFiles ? "danger" : "warning",
       onConfirm: async () => {
         try {
-          const result = await window.electron.removeWebDavTracks(
-            list.id,
-            tracks.map(track => track.id),
-            deleteFiles,
-          );
+          const result = await window.electron.removeWebDavTracks(listId, trackIds, deleteFiles);
           const removed = new Set(result.removed);
           setSelectedIds(previous => previous.filter(id => !removed.has(id)));
           if (result.error) {
@@ -398,7 +394,6 @@ const RemoteMusicPage = () => {
           onSaved={id => {
             chooseList(id);
             setEditor(undefined);
-            refresh();
           }}
         />
       )}

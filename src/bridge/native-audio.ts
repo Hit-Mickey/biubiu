@@ -15,6 +15,9 @@ export interface NativeAudioStateSnapshot {
   rate: number;
   looping: boolean;
   playId?: string;
+  nextId?: string | null;
+  queueReady?: boolean;
+  randomOffset?: number;
   title?: string;
   artist?: string;
   cover?: string;
@@ -51,7 +54,8 @@ export interface NativeQueueTrack {
 }
 
 export interface NativeQueueSnapshot {
-  list: NativeQueueTrack[];
+  /** Omitted for playback changes. An explicit empty array clears the queue. */
+  list?: NativeQueueTrack[];
   playId?: string;
   nextId?: string;
   randomOffset?: number;
@@ -508,7 +512,7 @@ export function syncNativeMetadata(meta: NativeTrackMetadata) {
 
 export function syncNativeQueue(snapshot: NativeQueueSnapshot) {
   if (!isTauriRuntime()) return;
-  void invoke("audio_sync_queue", { snapshot }).catch(() => undefined);
+  return invoke<void>("audio_sync_queue", { snapshot });
 }
 
 export function setNativeFftEnabled(enabled: boolean) {

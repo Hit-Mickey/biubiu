@@ -9,17 +9,18 @@ import { formatUrlProtocol } from "@/common/utils/url";
 
 interface Props extends ImageProps {
   params?: string;
+  coverEdge?: 128 | 256;
   emptyPlaceholder?: React.ReactNode;
 }
 
-const Image = ({ params, width, height, src, className, emptyPlaceholder, ...rest }: Props) => {
+const Image = ({ params, width, height, src, className, emptyPlaceholder, coverEdge, ...rest }: Props) => {
   const [failedSrc, setFailedSrc] = useState<string>();
   const formatSrc = formatUrlProtocol(src);
   const finalSrc =
     params && formatSrc && formatSrc.includes("/bfs/") && !formatSrc.includes("@")
       ? `${formatSrc}@${params}`
       : formatSrc;
-  const resolvedSrc = resolveMediaUrl(finalSrc);
+  const resolvedSrc = resolveMediaUrl(finalSrc, coverEdge);
 
   if (!src || failedSrc === src) {
     return (

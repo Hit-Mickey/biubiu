@@ -151,11 +151,11 @@ pub fn run() {
             #[cfg(desktop)]
             commands::desktop_lyrics_set_locked,
             #[cfg(desktop)]
-            commands::desktop_lyrics_set_unlock_hovered,
-            #[cfg(desktop)]
             commands::desktop_lyrics_set_appearance,
             #[cfg(desktop)]
             commands::desktop_lyrics_get_state,
+            #[cfg(desktop)]
+            commands::desktop_lyrics_set_layout,
             #[cfg(desktop)]
             commands::desktop_lyrics_show_line,
             commands::audio_get_state,
@@ -379,6 +379,7 @@ pub fn run() {
         RunEvent::Exit => {
             if let Some(state) = app_handle.try_state::<Arc<AppState>>() {
                 state.downloads.quit_and_save();
+                state.webdav.flush_tags();
                 state.audio.save_progress();
                 state.audio.stop();
                 state.http.save_cookies();

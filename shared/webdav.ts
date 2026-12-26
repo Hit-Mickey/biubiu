@@ -54,6 +54,12 @@ export interface WebDavLibrary {
   preferences: WebDavPreferences;
 }
 
+export interface WebDavTagsUpdate {
+  listId: string;
+  syncedAt: number;
+  tracks: WebDavTrack[];
+}
+
 export interface WebDavRemoveResult {
   removed: string[];
   error?: string;

@@ -39,6 +39,8 @@ import { usePlayerVisibility } from "./use-player-visibility";
 
 const PageList = lazy(() => import("./page-list"));
 const platform = window.electron.getPlatform();
+// Keep just the first completed entrance across drawer unmounts in this window.
+let hasEntered = false;
 
 // A single transform can run in the compositor without updating y in JavaScript each frame.
 const drawerVariants: NonNullable<ComponentProps<typeof Drawer>["motionProps"]>["variants"] = {
@@ -88,7 +90,7 @@ const FullScreenPlayer = ({ lyrics }: { lyrics: TrackLyrics }) => {
       (isPageListOpen && !!playItem?.hasMultiPart),
     platform,
   );
-  const [firstOpenFinished, setFirstOpenFinished] = useState(false);
+  const [firstOpenFinished, setFirstOpenFinished] = useState(() => hasEntered);
   const [playerContent, setPlayerContent] = useState<HTMLDivElement | null>(null);
   const controlsRef = useRef<HTMLDivElement>(null);
   const [controlsHeight, setControlsHeight] = useState(80);
@@ -196,6 +198,7 @@ const FullScreenPlayer = ({ lyrics }: { lyrics: TrackLyrics }) => {
         onAnimationComplete: animation => {
           // The first slide only moves the shell. Keep media drawing out of that animation.
           if (!showMedia && animation === "enter" && useModalStore.getState().isFullScreenPlayerOpen) {
+            hasEntered = true;
             startTransition(() => setFirstOpenFinished(true));
           }
         },

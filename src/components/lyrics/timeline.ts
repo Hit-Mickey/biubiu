@@ -61,7 +61,7 @@ function addCompanion(line: LyricLine, text: string) {
   else if (!line.romanization) line.romanization = text;
 }
 
-function parseTrack(raw = "") {
+function parseTrack(raw = "", includeWords = true) {
   raw = raw.slice(0, maxLyricLength).trim();
   const offset = Number(/^\s*\[offset:\s*([+-]?\d{1,8})\s*\]\s*$/im.exec(raw)?.[1] ?? 0);
   const byTime = new Map<number, LyricLine>();
@@ -72,8 +72,10 @@ function parseTrack(raw = "") {
       addCompanion(existing, row.text);
       return existing;
     }
-    byTime.set(row.time, row);
-    return row;
+    // Companion tracks and the floating window only render whole lines.
+    const cue = !includeWords && row.words ? { time: row.time, end: row.end, text: row.text } : row;
+    byTime.set(cue.time, cue);
+    return cue;
   };
   for (const rawLine of raw.split(/\r?\n/)) {
     const line = rawLine.trim();
@@ -102,8 +104,8 @@ function parseTrack(raw = "") {
   return { lines: sorted.filter(row => row.text.trim()), plain };
 }
 
-export function parseLyrics({ lyrics, tLyrics, romaLyrics }: LyricText) {
-  const original = parseTrack(lyrics || tLyrics || romaLyrics);
+export function parseLyrics({ lyrics, tLyrics, romaLyrics }: LyricText, { includeWords = true } = {}) {
+  const original = parseTrack(lyrics || tLyrics || romaLyrics, includeWords);
   let plainTranslation = "";
   let plainRomanization = "";
   for (const [field, text] of [
@@ -111,7 +113,7 @@ export function parseLyrics({ lyrics, tLyrics, romaLyrics }: LyricText) {
     ["romanization", romaLyrics],
   ] as const) {
     if (!text || text === (lyrics || tLyrics || romaLyrics)) continue;
-    const side = parseTrack(text);
+    const side = parseTrack(text, false);
     if (original.lines.length) {
       if (side.lines.length) {
         const byTime = new Map(side.lines.map(row => [row.time, row.text]));
@@ -146,8 +148,7 @@ export function lastStarted(rows: readonly { time: number }[], ms: number) {
   return lo - 1;
 }
 
-export function activeLineAt(rows: LyricLine[], ms: number) {
-  const index = lastStarted(rows, ms);
-  if (index < 0) return rows.length ? 0 : -1; // keep the first line centered during the intro
-  return ms < (rows[index].end ?? Infinity) ? index : -1;
+export function activeLineAt(rows: readonly LyricLine[], ms: number) {
+  // End times stop word highlighting and scrolling. Only a new line replaces the displayed text.
+  return rows.length ? Math.max(0, lastStarted(rows, ms)) : -1;
 }

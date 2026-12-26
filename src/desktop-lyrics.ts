@@ -53,9 +53,28 @@ const color = document.querySelector<HTMLInputElement>("#lyric-color")!;
 const size = document.querySelector<HTMLSelectElement>("#lyric-size")!;
 const split = document.querySelector<HTMLInputElement>("#lyric-split")!;
 const status = document.getElementById("lyric-error")!;
-const scroller = observeLyricScroll(root.querySelector<HTMLElement>(".lyrics")!);
+const lyrics = root.querySelector<HTMLElement>(".lyrics")!;
+const toolbar = root.querySelector<HTMLElement>(".toolbar")!;
+const strips = [text, translation, romanization];
+const scroller = observeLyricScroll(lyrics);
+// The native window must fit the actual rows, even while its current size clips
+// them. Measure centered text widths independently of the marquee transform.
+const layout = new ResizeObserver(() => {
+  const bar = toolbar.getBoundingClientRect();
+  if (!bar.width || !bar.height) return;
+  const bands = [{ width: bar.width, top: bar.top, bottom: bar.bottom }];
+  for (const strip of strips) {
+    if (!strip.textContent) continue;
+    const viewport = strip.parentElement!.getBoundingClientRect();
+    const width = Math.min(strip.offsetWidth, viewport.width);
+    if (width && viewport.height) bands.push({ width, top: viewport.top, bottom: viewport.bottom });
+  }
+  void invoke("desktop_lyrics_set_layout", { bands }).catch(() => undefined);
+});
+layout.observe(toolbar);
+layout.observe(lyrics);
+strips.forEach(strip => layout.observe(strip));
 let locked = false;
-let inlineUnlock = false;
 let splitBilingual = defaultDesktopLyricsAppearance.splitBilingual;
 
 function update(request: Promise<void>) {
@@ -67,12 +86,6 @@ function update(request: Promise<void>) {
 }
 
 lock.addEventListener("click", () => update(bridge.setLocked(!locked)));
-lock.addEventListener("mouseenter", () => {
-  if (locked && inlineUnlock) bridge.setUnlockHovered(true);
-});
-lock.addEventListener("mouseleave", () => {
-  if (locked && inlineUnlock) bridge.setUnlockHovered(false);
-});
 color.addEventListener("change", () => update(bridge.setAppearance({ color: color.value })));
 size.addEventListener("change", () => update(bridge.setAppearance({ fontSize: Number(size.value) })));
 split.addEventListener("change", () => {
@@ -83,11 +96,9 @@ split.addEventListener("change", () => {
 document.getElementById("lyric-close")?.addEventListener("click", bridge.close);
 
 function onWindowState(state: DesktopLyricsWindowState) {
-  const justLocked = state.locked && !locked;
   locked = state.locked;
-  inlineUnlock = state.inlineUnlock;
   root.toggleAttribute("data-locked", locked);
-  root.toggleAttribute("data-inline-unlock", inlineUnlock);
+  root.toggleAttribute("data-inline-unlock", state.inlineUnlock);
   lock.textContent = locked ? "解锁歌词" : "锁定歌词";
   lock.title = locked ? "解锁歌词" : "锁定歌词后鼠标可穿透";
   color.value = state.appearance.color;
@@ -95,13 +106,11 @@ function onWindowState(state: DesktopLyricsWindowState) {
   split.checked = splitBilingual = state.appearance.splitBilingual;
   root.style.setProperty("--lyric-color", state.appearance.color);
   root.style.setProperty("--lyric-size", `${state.appearance.fontSize}px`);
-  if (justLocked && inlineUnlock && lock.matches(":hover")) bridge.setUnlockHovered(true);
   paint();
 }
 const unsubscribeHover = bridge.onHover(hovered => {
   root.setAttribute("data-native-hover", "");
   root.toggleAttribute("data-hovered", hovered);
-  if (!hovered && locked && inlineUnlock) bridge.setUnlockHovered(false);
 });
 let wantedId: string | undefined;
 let trackKey: string | undefined;
@@ -123,7 +132,7 @@ function paint() {
   const ms = currentTime * 1000 + (offset ?? 0);
   const index = activeLineAt(lines, ms);
   const row = lines[index];
-  const placeholder = lines.length || (wantedId && !sheet) ? "" : "暂无歌词";
+  const placeholder = wantedId && !sheet ? "歌词加载中…" : "暂无歌词";
   if (
     !shown ||
     shown.sheet !== sheet ||
@@ -157,7 +166,9 @@ async function loadTrack(id: string) {
     const adopted = saved?.edited ?? adoptedLyrics(saved);
     const native = adopted ? undefined : await getNativeLyrics(track);
     if (current !== revision) return;
-    sheet = native?.subtitles ? { ...emptySheet, lines: native.subtitles } : parseLyrics(adopted ?? native ?? {});
+    sheet = native?.subtitles
+      ? { ...emptySheet, lines: native.subtitles }
+      : parseLyrics(adopted ?? native ?? {}, { includeWords: false });
   } catch {
     if (current === revision) sheet = emptySheet;
   } finally {
@@ -201,7 +212,7 @@ const subscriptions = Promise.all([
     if (payload.text) {
       ++revision;
       reading = false;
-      sheet = parseLyrics(payload.text);
+      sheet = parseLyrics(payload.text, { includeWords: false });
     }
     paint();
   }),
@@ -213,6 +224,7 @@ void subscriptions.then(async () => {
 window.addEventListener(
   "unload",
   () => {
+    layout.disconnect();
     scroller.disconnect();
     unsubscribeState();
     unsubscribeHover();

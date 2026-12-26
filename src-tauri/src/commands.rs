@@ -18,7 +18,7 @@ use crate::audio_engine::{
 use crate::bili_http::{RustHttpRequest, RustHttpResponse};
 #[cfg(desktop)]
 use crate::desktop_lyrics::{
-    DesktopLyricLine, DesktopLyricsAppearancePatch, DesktopLyricsWindowState,
+    DesktopLyricLine, DesktopLyricsAppearancePatch, DesktopLyricsWindowState, OverlayBand,
 };
 use crate::download::{MediaDownloadTask, MediaDownloadTaskInput};
 use crate::external_playlist::{self, ExternalPlaylist, ExternalPlaylistRef};
@@ -588,16 +588,6 @@ pub fn desktop_lyrics_set_locked(
 
 #[cfg(desktop)]
 #[tauri::command]
-pub fn desktop_lyrics_set_unlock_hovered(
-    app: AppHandle,
-    state: State<'_, Arc<AppState>>,
-    hovered: bool,
-) {
-    state.desktop_lyrics.set_unlock_hovered(&app, hovered);
-}
-
-#[cfg(desktop)]
-#[tauri::command]
 pub fn desktop_lyrics_set_appearance(
     app: AppHandle,
     state: State<'_, Arc<AppState>>,
@@ -610,6 +600,18 @@ pub fn desktop_lyrics_set_appearance(
 #[tauri::command]
 pub fn desktop_lyrics_get_state(state: State<'_, Arc<AppState>>) -> DesktopLyricsWindowState {
     state.desktop_lyrics.get_state()
+}
+
+#[cfg(desktop)]
+#[tauri::command]
+pub fn desktop_lyrics_set_layout(
+    window: WebviewWindow,
+    state: State<'_, Arc<AppState>>,
+    bands: Vec<OverlayBand>,
+) {
+    if window.label() == "desktop-lyrics" {
+        state.desktop_lyrics.set_layout(&window, bands);
+    }
 }
 
 #[cfg(desktop)]
@@ -798,12 +800,14 @@ pub async fn local_music_scan(
     refresh: bool,
 ) -> Result<LocalLibrary, String> {
     let _guard = LIBRARY_WRITE.lock().await;
-    let mut items = Vec::new();
-    let mut unavailable = Vec::new();
+    let mut library = LocalLibrary {
+        items: Vec::new(),
+        unavailable: Vec::new(),
+    };
     for dir in dirs {
         if !refresh {
             if let Some(cached) = state.storage.local_tracks(&dir)? {
-                items.extend(cached);
+                library.append(cached);
                 continue;
             }
         }
@@ -821,15 +825,25 @@ pub async fn local_music_scan(
         match scanned {
             Ok(tracks) => {
                 state.storage.save_local_tracks(&dir, &tracks)?;
-                items.extend(tracks);
+                library.append(tracks);
             }
             Err(_) => {
-                items.extend(state.storage.local_tracks(&dir)?.unwrap_or_default());
-                unavailable.push(dir);
+                library.append(state.storage.local_tracks(&dir)?.unwrap_or_default());
+                library.unavailable.push(dir);
             }
         }
     }
-    Ok(LocalLibrary { items, unavailable })
+    Ok(library)
+}
+
+impl LocalLibrary {
+    fn append(&mut self, tracks: Vec<LocalMusicItem>) {
+        if self.items.is_empty() {
+            self.items = tracks;
+        } else {
+            self.items.extend(tracks);
+        }
+    }
 }
 
 #[cfg(desktop)]
@@ -868,8 +882,11 @@ pub async fn local_music_delete_file(
 // ======================== WebDAV & Backup ========================
 
 #[tauri::command]
-pub fn webdav_get_library(state: State<'_, Arc<AppState>>) -> WebDavLibraryPublic {
-    state.webdav.get_library()
+pub fn webdav_get_library(
+    state: State<'_, Arc<AppState>>,
+    selected_list_id: Option<String>,
+) -> WebDavLibraryPublic {
+    state.webdav.library_view(selected_list_id.as_deref())
 }
 
 #[tauri::command]

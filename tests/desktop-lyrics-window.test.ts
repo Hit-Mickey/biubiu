@@ -22,6 +22,7 @@ const getWebDavLyrics = vi.fn();
 
 beforeEach(() => {
   vi.resetModules();
+  invoke.mockClear();
   listeners.clear();
   id = "a";
   document.body.innerHTML = '<div id="root"></div>';
@@ -42,7 +43,6 @@ beforeEach(() => {
     onHover: subscribe,
     setLocked: vi.fn(),
     setAppearance: vi.fn().mockResolvedValue(undefined),
-    setUnlockHovered: vi.fn(),
     close: vi.fn(),
   };
   window.electron = { getTrackLyrics, getWebDavLyrics } as unknown as ElectronAPI;
@@ -54,6 +54,69 @@ beforeEach(() => {
 afterEach(() => {
   window.dispatchEvent(new Event("unload"));
   vi.unstubAllGlobals();
+});
+
+it("reports just the toolbar and visible lyric rows, clamping scrolling text to its viewport", async () => {
+  let measure!: () => void;
+  const disconnect = vi.fn();
+  vi.stubGlobal(
+    "ResizeObserver",
+    class {
+      constructor(private readonly callback: () => void) {}
+      observe(element: Element) {
+        if (element.matches(".toolbar")) measure = this.callback;
+      }
+      disconnect = disconnect;
+    },
+  );
+  getWebDavLyrics.mockResolvedValueOnce("[00:00]hello\n[00:00]你好\n[00:05]alone");
+  await import("@/desktop-lyrics");
+  await vi.waitFor(() => expect(line()).toBe("hello"));
+  function rect(element: Element, width: number, top: number, height: number) {
+    vi.spyOn(element, "getBoundingClientRect").mockReturnValue(new DOMRect(0, top, width, height));
+  }
+  rect(document.querySelector(".toolbar")!, 356, 4, 30);
+  const strips = document.querySelectorAll(".lyric-strip");
+  strips.forEach((strip, index) => {
+    Object.defineProperty(strip, "offsetWidth", { value: index ? 112 : 1200 });
+    rect(strip.parentElement!, 744, 38 + index * 32.5, 32.5);
+  });
+  const bar = { width: 356, top: 4, bottom: 34 };
+  const main = { width: 744, top: 38, bottom: 70.5 };
+  measure();
+  expect(invoke).toHaveBeenLastCalledWith("desktop_lyrics_set_layout", {
+    bands: [bar, main, { width: 112, top: 70.5, bottom: 103 }],
+  });
+  emit("audio://state", { playId: id, timeline: 1, currentTime: 5, isPlaying: true });
+  measure();
+  expect(invoke).toHaveBeenLastCalledWith("desktop_lyrics_set_layout", { bands: [bar, main] });
+  window.dispatchEvent(new Event("unload"));
+  expect(disconnect).toHaveBeenCalledTimes(2);
+});
+
+it("keeps the previous desktop line and translation until the next cue, then clears them on a track change", async () => {
+  getWebDavLyrics.mockResolvedValueOnce("[00:00]first<00:02>\n[00:00]第一行\n[00:03]\n[00:05]next<00:06>");
+  await import("@/desktop-lyrics");
+  await vi.waitFor(() => expect(line()).toBe("first"));
+  const translation = () => document.getElementById("lyric-translation")?.textContent;
+  const seek = (currentTime: number) =>
+    emit("audio://state", { playId: id, timeline: 1, currentTime, isPlaying: true });
+  seek(2);
+  emit("audio://progress", { timeline: 1, currentTime: 4.99 });
+  expect(line()).toBe("first");
+  expect(translation()).toBe("第一行");
+  seek(5);
+  expect(line()).toBe("next");
+  expect(translation()).toBe("");
+  seek(9);
+  expect(line()).toBe("next");
+  seek(3);
+  expect(line()).toBe("first");
+  id = "b";
+  getWebDavLyrics.mockResolvedValueOnce("");
+  seek(0);
+  await vi.waitFor(() => expect(line()).toBe("暂无歌词"));
+  expect(translation()).toBe("");
 });
 
 it("reflows an inline bilingual cue in place and sends the layout preference from the floating toolbar", async () => {
