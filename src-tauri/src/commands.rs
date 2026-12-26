@@ -23,9 +23,9 @@ use crate::desktop_lyrics::{
 use crate::download::{MediaDownloadTask, MediaDownloadTaskInput};
 use crate::external_playlist::{self, ExternalPlaylist, ExternalPlaylistRef};
 use crate::font::{self, FontInfo};
-use crate::local_music;
 #[cfg(desktop)]
-use crate::local_music::{LocalMusicItem, ResolvedLocalMusic};
+use crate::local_music::ResolvedLocalMusic;
+use crate::local_music::{self, LocalMusicItem};
 use crate::lyrics::{
     self, GetNeteaseLyricsParams, LyricText, QQLyricSong, SearchLrclibParams, SearchNeteaseParams,
 };
@@ -59,8 +59,22 @@ pub fn store_set(
         .pointer("/appSettings/reportPlayHistory")
         .and_then(Value::as_bool)
         .unwrap_or(true);
+    #[cfg(target_os = "android")]
+    let mix = value
+        .pointer("/appSettings/mixWithOtherApps")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
     state.storage.store_set(&name, value)?;
     if name == "app-settings" {
+        #[cfg(target_os = "android")]
+        if state
+            .audio
+            .mix_with_other_apps
+            .swap(mix, std::sync::atomic::Ordering::Relaxed)
+            != mix
+        {
+            state.audio.emit_state();
+        }
         state.audio.reporter.set_enabled(reporting);
         let ffmpeg = state.resolve_ffmpeg_path();
         state.audio.set_ffmpeg_path(ffmpeg.clone());
@@ -402,7 +416,8 @@ pub async fn lyrics_read_local(
                         "documentLyrics",
                         serde_json::json!({"uri":audio_url}),
                     )
-                    .await?;
+                    .await
+                    .unwrap_or_default();
                     return tokio::task::spawn_blocking(move || {
                         let sidecar = sidecars
                             .into_iter()
@@ -700,8 +715,8 @@ pub fn audio_stop(state: State<'_, Arc<AppState>>) {
 }
 
 #[tauri::command]
-pub fn audio_seek(state: State<'_, Arc<AppState>>, position_secs: f64) {
-    state.audio.seek(position_secs);
+pub fn audio_seek(state: State<'_, Arc<AppState>>, position_secs: f64, src: Option<String>) {
+    state.audio.seek_source(position_secs, src.as_deref());
 }
 
 #[tauri::command]
@@ -791,12 +806,55 @@ pub async fn download_clear_list(state: State<'_, Arc<AppState>>) -> Result<(), 
 
 // ======================== Local Music ========================
 
-#[cfg(desktop)]
+// A page can be remounted during a scan. Serialize scans and deletes so a stale
+// result cannot resurrect a deleted track, without holding the SQLite lock over I/O.
+static LIBRARY_WRITE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+#[derive(serde::Serialize)]
+pub struct LocalLibrary {
+    items: Vec<LocalMusicItem>,
+    unavailable: Vec<String>,
+}
+
 #[tauri::command]
-pub async fn local_music_scan(dirs: Vec<String>) -> Result<Vec<LocalMusicItem>, String> {
-    tokio::task::spawn_blocking(move || local_music::scan_local_music(dirs))
-        .await
-        .map_err(|e| e.to_string())
+pub async fn local_music_scan(
+    state: State<'_, Arc<AppState>>,
+    dirs: Vec<String>,
+    refresh: bool,
+) -> Result<LocalLibrary, String> {
+    let _guard = LIBRARY_WRITE.lock().await;
+    let mut items = Vec::new();
+    let mut unavailable = Vec::new();
+    for dir in dirs {
+        if !refresh {
+            if let Some(cached) = state.storage.local_tracks(&dir)? {
+                items.extend(cached);
+                continue;
+            }
+        }
+        #[cfg(desktop)]
+        let scanned = {
+            let root = dir.clone();
+            tokio::task::spawn_blocking(move || local_music::scan_local_music(vec![root]))
+                .await
+                .map_err(|e| e.to_string())?
+        };
+        #[cfg(target_os = "android")]
+        let scanned =
+            crate::android::call::<Vec<LocalMusicItem>>("scan", serde_json::json!({"dirs":[dir]}))
+                .await;
+        match scanned {
+            Ok(tracks) => {
+                state.storage.save_local_tracks(&dir, &tracks)?;
+                items.extend(tracks);
+            }
+            Err(_) => {
+                items.extend(state.storage.local_tracks(&dir)?.unwrap_or_default());
+                unavailable.push(dir);
+            }
+        }
+    }
+    Ok(LocalLibrary { items, unavailable })
 }
 
 #[cfg(desktop)]
@@ -811,10 +869,25 @@ pub async fn local_music_resolve(
         .map_err(|e| e.to_string())
 }
 
-#[cfg(desktop)]
 #[tauri::command]
-pub fn local_music_delete_file(state: State<'_, Arc<AppState>>, file_path: String) -> bool {
-    local_music::delete_local_music_file(&file_path, &state.storage.get_local_music_dirs())
+pub async fn local_music_delete_file(
+    state: State<'_, Arc<AppState>>,
+    file_path: String,
+) -> Result<bool, String> {
+    let _guard = LIBRARY_WRITE.lock().await;
+    let dirs = state.storage.get_local_music_dirs();
+    #[cfg(desktop)]
+    let deleted = local_music::delete_local_music_file(&file_path, &dirs);
+    #[cfg(target_os = "android")]
+    let deleted = crate::android::call::<bool>(
+        "deleteDocument",
+        serde_json::json!({"uri":file_path,"dirs":dirs}),
+    )
+    .await?;
+    if deleted {
+        state.storage.remove_local_track(&file_path)?;
+    }
+    Ok(deleted)
 }
 
 // ======================== WebDAV & Backup ========================

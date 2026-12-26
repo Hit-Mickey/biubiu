@@ -29,19 +29,26 @@ impl WebDavCache {
         }
     }
 
+    pub fn complete_audio(&self, version: &str, expected: Option<u64>) -> Option<PathBuf> {
+        let path = self.get_cached_file(version)?;
+        let size = path.metadata().ok()?.len();
+        (size > 0 && expected.filter(|n| *n > 0).is_none_or(|n| n == size)).then_some(path)
+    }
+
     pub async fn write_response(
         &self,
         version: &str,
         response: reqwest::Response,
+        expected: Option<u64>,
     ) -> Result<(), String> {
         use futures_util::StreamExt;
         use tokio::io::AsyncWriteExt;
 
         let target = self.entry_path(version).ok_or("invalid cache version")?;
-        if response
-            .content_length()
-            .is_some_and(|len| len > MAX_CACHE_BYTES)
-        {
+        let expected = expected
+            .filter(|n| *n > 0)
+            .or_else(|| response.content_length());
+        if expected.is_some_and(|len| len > MAX_CACHE_BYTES) {
             return Ok(());
         }
         tokio::fs::create_dir_all(&self.dir)
@@ -61,6 +68,9 @@ impl WebDavCache {
             file.write_all(&chunk)
                 .await
                 .map_err(|err| err.to_string())?;
+        }
+        if total == 0 || expected != Some(total) {
+            return Err("WebDAV 缓存长度不完整".into());
         }
         file.flush().await.map_err(|err| err.to_string())?;
         drop(file);

@@ -71,6 +71,7 @@ export const useSettings = create<AppSettings & SettingsActions>()(
           backgroundColor: state.backgroundColor,
           borderRadius: state.borderRadius,
           audioQuality: state.audioQuality,
+          mixWithOtherApps: state.mixWithOtherApps,
           hiddenMenuKeys: state.hiddenMenuKeys,
           displayMode: state.displayMode,
           ffmpegPath: state.ffmpegPath,

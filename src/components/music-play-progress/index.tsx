@@ -15,7 +15,9 @@ interface Props {
 
 const MusicPlayProgress = memo(({ isDisabled, className, trackClassName }: Props) => {
   const [hovered, setHovered] = useState(false);
-  const currentTime = usePlayProgress(s => s.currentTime);
+  const [preview, setPreview] = useState<number>();
+  const playback = usePlayProgress(s => s.currentTime);
+  const currentTime = preview ?? playback;
   const duration = usePlayList(s => s.duration);
   const seek = usePlayList(s => s.seek);
 
@@ -24,7 +26,7 @@ const MusicPlayProgress = memo(({ isDisabled, className, trackClassName }: Props
   return (
     <div className={twMerge("flex w-3/4 items-center space-x-2", className)}>
       <div className="flex justify-center text-sm whitespace-nowrap opacity-70">
-        {currentTime ? formatDuration(currentTime) : "-:--"}
+        {currentTime || duration ? formatDuration(currentTime) : "-:--"}
       </div>
       <Slider
         aria-label="播放进度"
@@ -32,7 +34,11 @@ const MusicPlayProgress = memo(({ isDisabled, className, trackClassName }: Props
         minValue={0}
         maxValue={duration}
         value={currentTime}
-        onChange={v => seek(v as number)}
+        onChange={v => setPreview(v as number)}
+        onChangeEnd={v => {
+          setPreview(undefined);
+          seek(v as number);
+        }}
         isDisabled={isDisabled}
         size="sm"
         color="primary"

@@ -1,4 +1,5 @@
 use std::io::{self, Read, Seek, SeekFrom};
+use std::time::Duration;
 
 use parking_lot::Mutex;
 use reqwest::blocking::{Client, Response};
@@ -15,10 +16,20 @@ pub struct HttpAudio {
     position: u64,
     stream_position: u64,
     length: Option<u64>,
+    use_range: bool,
 }
 
 impl HttpAudio {
     pub fn open(client: Client, url: String, headers: HeaderMap) -> io::Result<Self> {
+        Self::open_sized(client, url, headers, None)
+    }
+
+    pub fn open_sized(
+        client: Client,
+        url: String,
+        headers: HeaderMap,
+        length: Option<u64>,
+    ) -> io::Result<Self> {
         let mut reader = Self {
             client,
             url,
@@ -26,22 +37,75 @@ impl HttpAudio {
             response: Mutex::new(None),
             position: 0,
             stream_position: 0,
-            length: None,
+            length: length.filter(|n| *n > 0),
+            use_range: true,
         };
-        reader.connect()?;
+        reader.retry(|s| s.connect())?;
         Ok(reader)
     }
 
+    // Interruptions and expired idle sockets must resume at the first unread byte.
+    // Never surface a truncated network response to the decoder as a normal EOF.
+    fn retry<T>(&mut self, mut action: impl FnMut(&mut Self) -> io::Result<T>) -> io::Result<T> {
+        for attempt in 0..=2 {
+            match action(self) {
+                Ok(value) => return Ok(value),
+                Err(err) => {
+                    self.response.get_mut().take();
+                    if attempt == 2
+                        || matches!(
+                            err.kind(),
+                            io::ErrorKind::InvalidData
+                                | io::ErrorKind::PermissionDenied
+                                | io::ErrorKind::NotFound
+                        )
+                    {
+                        return Err(if err.kind() == io::ErrorKind::UnexpectedEof {
+                            io::Error::other(err)
+                        } else {
+                            err
+                        });
+                    }
+                    std::thread::sleep(Duration::from_millis(150 << attempt));
+                }
+            }
+        }
+        unreachable!()
+    }
+
     fn connect(&mut self) -> io::Result<()> {
-        let mut response = self
-            .client
-            .get(&self.url)
-            .headers(self.headers.clone())
-            .header(ACCEPT_ENCODING, "identity")
-            .header(RANGE, format!("bytes={}-", self.position))
-            .send()
-            .and_then(Response::error_for_status)
-            .map_err(io::Error::other)?;
+        self.response.get_mut().take();
+        let mut response = loop {
+            let mut request = self
+                .client
+                .get(&self.url)
+                .headers(self.headers.clone())
+                .header(ACCEPT_ENCODING, "identity");
+            if self.use_range {
+                request = request.header(RANGE, format!("bytes={}-", self.position));
+            }
+            let response = request
+                .send()
+                .map_err(|e| io::Error::other(e.without_url()))?;
+            if self.use_range
+                && matches!(
+                    response.status(),
+                    StatusCode::RANGE_NOT_SATISFIABLE | StatusCode::BAD_REQUEST
+                )
+            {
+                self.use_range = false;
+                continue;
+            }
+            break response;
+        };
+        match response.status() {
+            StatusCode::OK | StatusCode::PARTIAL_CONTENT => {}
+            StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => {
+                return Err(io::ErrorKind::PermissionDenied.into())
+            }
+            StatusCode::NOT_FOUND => return Err(io::ErrorKind::NotFound.into()),
+            status => return Err(io::Error::other(format!("音频请求失败 ({status})"))),
+        }
         if response.status() == StatusCode::PARTIAL_CONTENT {
             let (range, total) = response
                 .headers()
@@ -63,10 +127,16 @@ impl HttpAudio {
             }
             self.length = total.parse().ok().or(self.length);
         } else {
-            self.length = response.content_length();
+            if response.content_length() == Some(0) {
+                return Err(io::Error::other("音频响应为空"));
+            }
+            self.length = response.content_length().or(self.length);
             // Some WebDAV servers ignore Range. Discard the prefix with bounded memory.
             if self.position > 0 {
-                io::copy(&mut (&mut response).take(self.position), &mut io::sink())?;
+                let skipped = io::copy(&mut (&mut response).take(self.position), &mut io::sink())?;
+                if skipped != self.position {
+                    return Err(io::Error::other("音频数据提前中断"));
+                }
             }
         }
         self.stream_position = self.position;
@@ -80,17 +150,16 @@ impl Read for HttpAudio {
         if buf.is_empty() || self.length.is_some_and(|len| self.position >= len) {
             return Ok(0);
         }
-        if self.position != self.stream_position {
-            self.connect()?;
-        }
-        let mut n = self.response.get_mut().as_mut().unwrap().read(buf)?;
-        if n == 0 && self.length.is_some_and(|len| self.position < len) {
-            self.connect()?;
-            n = self.response.get_mut().as_mut().unwrap().read(buf)?;
-            if n == 0 {
-                return Err(io::ErrorKind::UnexpectedEof.into());
+        let n = self.retry(|s| {
+            if s.position != s.stream_position || s.response.get_mut().is_none() {
+                s.connect()?;
             }
-        }
+            let n = s.response.get_mut().as_mut().unwrap().read(buf)?;
+            if n == 0 && (s.position == 0 || s.length.is_some_and(|len| s.position < len)) {
+                return Err(io::Error::other("音频数据提前中断"));
+            }
+            Ok(n)
+        })?;
         self.position += n as u64;
         self.stream_position = self.position;
         Ok(n)

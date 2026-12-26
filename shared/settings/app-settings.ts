@@ -7,6 +7,7 @@ export const defaultAppSettings: AppSettings = {
   primaryColor: "#1088FF",
   backgroundColor: "",
   audioQuality: "auto",
+  mixWithOtherApps: true,
   hiddenMenuKeys: [],
   displayMode: "list",
   ffmpegPath: "",

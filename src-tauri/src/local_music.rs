@@ -4,30 +4,37 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
+use lofty::config::{ParseOptions, ParsingMode};
 use lofty::file::{AudioFile, TaggedFileExt};
+use lofty::id3::v2::{Frame, Id3v2Tag, SynchronizedTextFrame, TimestampFormat};
 use lofty::probe::Probe;
+use lofty::tag::TagType;
 use lofty::tag::{Accessor, ItemKey};
 use md5::{Digest, Md5};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use url::Url;
 
 use crate::webdav::metadata::{decode_text_bytes, MAX_LYRIC_LENGTH};
 
 const AUDIO_EXTS: &[&str] = &["mp3", "flac", "wav", "m4a", "aac", "ogg", "wma", "aiff"];
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LocalMusicItem {
     pub id: String,
     pub path: String,
     pub dir: String,
     pub title: String,
+    pub filename: String,
+    pub artist: Option<String>,
+    pub album: Option<String>,
+    pub modified_at: Option<u64>,
     pub size: u64,
     pub format: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub duration: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub created_time: Option<u64>,
+    pub created_at: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -59,24 +66,21 @@ pub fn local_file_id(path: &Path) -> String {
     hex::encode(hasher.finalize())
 }
 
-fn list_dir_audio_files(dir: &str) -> Vec<PathBuf> {
+fn list_dir_audio_files(dir: &str) -> std::io::Result<Vec<PathBuf>> {
     let mut files = Vec::new();
-    let Ok(rd) = std::fs::read_dir(dir) else {
-        return files;
-    };
-    for entry in rd.flatten() {
-        let path = entry.path();
+    for entry in std::fs::read_dir(dir)? {
+        let path = entry?.path();
         if path.is_file() && is_audio_file(&path) {
             files.push(path);
         }
     }
-    files
+    Ok(files)
 }
 
-pub fn scan_local_music(dirs: Vec<String>) -> Vec<LocalMusicItem> {
+pub fn scan_local_music(dirs: Vec<String>) -> Result<Vec<LocalMusicItem>, String> {
     let mut items = Vec::new();
     for dir in dirs {
-        for file in list_dir_audio_files(&dir) {
+        for file in list_dir_audio_files(&dir).map_err(|e| e.to_string())? {
             let Ok(meta) = std::fs::metadata(&file) else {
                 continue;
             };
@@ -94,16 +98,23 @@ pub fn scan_local_music(dirs: Vec<String>) -> Vec<LocalMusicItem> {
 
             let mut title = fallback_title;
             let mut duration = None;
+            let mut artist = None;
+            let mut album = None;
             if let Some(probe) = Probe::open(&file)
                 .ok()
                 .and_then(|p| p.guess_file_type().ok())
             {
-                if let Ok(tagged) = probe.read() {
+                if let Ok(tagged) = probe
+                    .options(ParseOptions::new().read_cover_art(false))
+                    .read()
+                {
                     let secs = tagged.properties().duration().as_secs_f64();
                     if secs.is_finite() && secs > 0.0 {
                         duration = Some(secs);
                     }
                     if let Some(tag) = tagged.primary_tag().or_else(|| tagged.first_tag()) {
+                        artist = tag.artist().map(|s| s.into_owned());
+                        album = tag.album().map(|s| s.into_owned());
                         if let Some(t) = tag.title() {
                             let trimmed = t.trim();
                             if !trimmed.is_empty() {
@@ -129,11 +140,23 @@ pub fn scan_local_music(dirs: Vec<String>) -> Vec<LocalMusicItem> {
                 size: meta.len(),
                 format,
                 duration,
-                created_time,
+                filename: file
+                    .file_name()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .into_owned(),
+                artist,
+                album,
+                created_at: created_time,
+                modified_at: meta
+                    .modified()
+                    .ok()
+                    .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                    .map(|t| t.as_millis() as u64),
             });
         }
     }
-    items
+    Ok(items)
 }
 
 pub fn resolve_local_music(ids: Vec<String>, dirs: Vec<String>) -> Vec<ResolvedLocalMusic> {
@@ -146,7 +169,7 @@ pub fn resolve_local_music(ids: Vec<String>, dirs: Vec<String>) -> Vec<ResolvedL
         return out;
     }
     for dir in dirs {
-        for file in list_dir_audio_files(&dir) {
+        for file in list_dir_audio_files(&dir).unwrap_or_default() {
             let id = local_file_id(&file);
             if wanted.remove(&id) {
                 out.push(ResolvedLocalMusic {
@@ -217,11 +240,107 @@ pub(crate) fn read_sidecar(file: File) -> Option<String> {
     (!text.is_empty()).then_some(text)
 }
 
-pub(crate) fn read_embedded_lyrics(file: File) -> Option<String> {
-    let tagged = Probe::new(file).guess_file_type().ok()?.read().ok()?;
-    let tag = tagged.primary_tag().or_else(|| tagged.first_tag())?;
-    let text = tag.get_string(&ItemKey::Lyrics)?.trim();
+fn synchronized_lyrics(bytes: &[u8]) -> Option<String> {
+    if bytes.first() == Some(&1) && !matches!(bytes.get(6..8), Some([0xff, 0xfe] | [0xfe, 0xff])) {
+        return None;
+    }
+    if bytes.len() > MAX_LYRIC_LENGTH {
+        return None;
+    }
+    let frame = SynchronizedTextFrame::parse(bytes, Default::default()).ok()?;
+    let mut text = String::new();
+    for (ms, part) in frame.content {
+        if part.trim().is_empty() {
+            continue;
+        }
+        if frame.timestamp_format == TimestampFormat::MS {
+            use std::fmt::Write;
+            let _ = write!(
+                text,
+                "[{:02}:{:02}.{:03}]",
+                ms / 60000,
+                ms / 1000 % 60,
+                ms % 1000
+            );
+        }
+        text.push_str(part.trim());
+        text.push('\n');
+        if text.len() >= MAX_LYRIC_LENGTH {
+            break;
+        }
+    }
+    (!text.is_empty()).then(|| text.trim_end().chars().take(MAX_LYRIC_LENGTH).collect())
+}
+
+fn lyric_value(item: &lofty::tag::TagItem) -> Option<String> {
+    let value = item.value();
+    let raw = match item.key() {
+        ItemKey::Lyrics => value.text()?,
+        ItemKey::Unknown(key)
+            if matches!(
+                key.to_ascii_uppercase()
+                    .replace([' ', '_', '-'], "")
+                    .as_str(),
+                "LYRIC"
+                    | "LYRICS"
+                    | "UNSYNCEDLYRICS"
+                    | "UNSYNCHRONIZEDLYRICS"
+                    | "SYNCEDLYRICS"
+                    | "SYNCHRONIZEDLYRICS"
+                    | "USLT"
+                    | "LRC"
+                    | "WM/LYRICS"
+            ) =>
+        {
+            value.text()?
+        }
+        // Some tag editors write LRC to COMMENT. Never show ordinary comments as lyrics.
+        ItemKey::Comment if value.text()?.contains("[00:") => value.text()?,
+        _ => return None,
+    };
+    let text = raw.trim_matches(|c: char| c.is_whitespace() || c == '\u{feff}' || c == '\0');
     (!text.is_empty()).then(|| text.chars().take(MAX_LYRIC_LENGTH).collect())
+}
+
+pub(crate) fn read_embedded_lyrics(file: File) -> Option<String> {
+    let options = ParseOptions::new()
+        .read_properties(false)
+        .read_cover_art(false)
+        .parsing_mode(ParsingMode::Relaxed);
+    let mut tagged = Probe::new(std::io::BufReader::new(file))
+        .options(options)
+        .guess_file_type()
+        .ok()?
+        .read()
+        .ok()?;
+    let mut plain = None;
+    for item in tagged.tags().iter().flat_map(|tag| tag.items()) {
+        if let Some(text) = lyric_value(item) {
+            if text.lines().any(|line| {
+                line.trim_start().starts_with('[') && line.contains(':') && line.contains(']')
+            }) {
+                return Some(text);
+            }
+            plain.get_or_insert(text);
+        }
+    }
+    // Lofty keeps SYLT in the format-specific ID3 companion, outside generic TagItems.
+    if let Some(tag) = tagged
+        .remove(TagType::Id3v2)
+        .filter(|t| t.has_format_specific_items())
+    {
+        let id3 = Id3v2Tag::from(tag);
+        for frame in &id3 {
+            if let Frame::Binary(binary) = frame {
+                if frame.id().as_str() == "SYLT" {
+                    if let Some(text) = synchronized_lyrics(&binary.data) {
+                        return Some(text);
+                    }
+                }
+            }
+        }
+    }
+    plain
 }
 
 pub fn read_local_lyrics(audio_url: &str, allowed_roots: &[String]) -> Option<String> {

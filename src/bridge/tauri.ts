@@ -131,7 +131,7 @@ export function createTauriElectronAPI(): ElectronAPI {
     retryMediaDownloadTask: id => invoke("download_retry_task", { id }),
     clearMediaDownloadTaskList: () => invoke("download_clear_list"),
 
-    scanLocalMusic: dirs => invoke<LocalMusicItem[]>("local_music_scan", { dirs }),
+    scanLocalMusic: (dirs, refresh = false) => invoke("local_music_scan", { dirs, refresh }),
     resolveLocalMusic: ids => invoke<Pick<LocalMusicItem, "id" | "path">[]>("local_music_resolve", { ids }),
     deleteLocalMusicFile: filePath => invoke<boolean>("local_music_delete_file", { filePath }),
 

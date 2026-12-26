@@ -306,6 +306,27 @@ export const SystemSettingsTab = ({
           />
         </div>
       </div>
+      {window.electron.getPlatform() === "android" && (
+        <div className="settings-row flex w-full min-w-0 items-center justify-between">
+          <div className="settings-row-label mr-6 min-w-0 space-y-1">
+            <div className="text-medium font-medium">允许与其他应用同时播放</div>
+            <div className="text-sm text-zinc-500">开启后，收到通知或其他应用播放声音时继续播放音乐</div>
+          </div>
+          <Controller
+            control={control}
+            name="mixWithOtherApps"
+            render={({ field }) => (
+              <Switch
+                aria-label="允许与其他应用同时播放"
+                className="settings-row-control shrink-0 @max-[36rem]/settings-page:self-start"
+                disableAnimation
+                isSelected={field.value}
+                onValueChange={field.onChange}
+              />
+            )}
+          />
+        </div>
+      )}
       {/* 播放记录上报 */}
       <div className="settings-row flex w-full min-w-0 items-center justify-between">
         <div className="settings-row-label mr-6 min-w-0 space-y-1">

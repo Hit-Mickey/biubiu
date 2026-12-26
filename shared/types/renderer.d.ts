@@ -13,7 +13,11 @@ declare global {
     size: number;
     format: string;
     duration?: number;
-    createdTime?: number;
+    filename: string;
+    artist?: string;
+    album?: string;
+    createdAt?: number;
+    modifiedAt?: number;
   }
 
   interface ElectronAPI {
@@ -131,7 +135,7 @@ declare global {
     /** 清除下载任务列表 */
     clearMediaDownloadTaskList: () => Promise<void>;
     /** 扫描本地音乐文件 */
-    scanLocalMusic: (dirs: string[]) => Promise<LocalMusicItem[]>;
+    scanLocalMusic: (dirs: string[], refresh?: boolean) => Promise<{ items: LocalMusicItem[]; unavailable: string[] }>;
     resolveLocalMusic: (ids: string[]) => Promise<Pick<LocalMusicItem, "id" | "path">[]>;
     /** 删除本地音乐文件 */
     deleteLocalMusicFile: (filePath: string) => Promise<boolean>;

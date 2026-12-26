@@ -14,6 +14,7 @@ export interface VirtualGridPageListProps<T> {
   getScrollElement: () => HTMLElement | null;
   className?: string;
   rowHeight?: number;
+  singleColumnBelow?: number;
   onLoadMore?: () => void;
   hasMore?: boolean;
   loading: boolean;
@@ -28,6 +29,7 @@ const VirtualGridPageList = <T,>({
   getScrollElement,
   className,
   rowHeight = 220,
+  singleColumnBelow = 0,
   onLoadMore,
   hasMore,
   loading,
@@ -55,13 +57,14 @@ const VirtualGridPageList = <T,>({
   }, []);
 
   const columns = useMemo(() => {
+    if (width < singleColumnBelow) return 1;
     if (!width) return 2;
     if (width >= 1536) return 6;
     if (width >= 1280) return 5;
     if (width >= 1024) return 4;
     if (width >= 768) return 3;
     return 2;
-  }, [width]);
+  }, [width, singleColumnBelow]);
 
   const rows = useMemo(() => {
     const result: T[][] = [];

@@ -36,10 +36,10 @@ internal class MusicDocuments(private val context: Context) {
             null, null, null)?.use { c ->
             while (c.moveToNext()) result.add(Entry(DocumentsContract.buildDocumentUriUsingTree(root, c.getString(0)),
                 c.getString(1) ?: continue, c.getLong(2), c.getLong(3)))
-        }
+        } ?: error("无法访问本地音乐目录")
         return result
     }
-    private data class Tags(val title: String, val duration: Double)
+    private data class Tags(val title: String, val duration: Double, val artist: String = "", val album: String = "")
     private val tags = LruCache<String, Tags>(512)
     private fun readTags(entry: Entry): Tags {
         val key = "${entry.uri}:${entry.size}:${entry.time}"
@@ -49,7 +49,9 @@ internal class MusicDocuments(private val context: Context) {
         val value = try {
             retriever.setDataSource(context, entry.uri)
             Tags(retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_TITLE)?.takeIf { it.isNotBlank() } ?: fallback,
-                (retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull() ?: 0) / 1000.0)
+                (retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull() ?: 0) / 1000.0,
+                retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_ARTIST).orEmpty(),
+                retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_ALBUM).orEmpty())
         } catch (_: RuntimeException) { Tags(fallback, 0.0) }
         finally { retriever.release() }
         tags.put(key,value)
@@ -62,8 +64,15 @@ internal class MusicDocuments(private val context: Context) {
         for (i in 0 until dirs.length()) {
             val root = resolver.persistedUriPermissions.firstOrNull {
                 it.isReadPermission && it.uri.toString() == dirs.getString(i)
-            }?.uri ?: continue
-            val files = try { entries(root) } catch (_: SecurityException) { continue }
+            }?.uri
+            if (root == null) {
+                if (wanted == null) error("请重新授权本地音乐目录")
+                continue
+            }
+            val files = try { entries(root) } catch (e: Exception) {
+                if (wanted == null) throw e
+                continue
+            }
             for (entry in files) {
                 val ext = entry.name.substringAfterLast('.', "").lowercase()
                 if (ext !in audio) continue
@@ -72,7 +81,8 @@ internal class MusicDocuments(private val context: Context) {
                 if (wanted != null && id !in wanted) continue
                 result.add(if (wanted != null) mapOf("id" to id, "path" to path)
                 else readTags(entry).let { tag -> mapOf("id" to id, "path" to path, "dir" to root.toString(), "title" to tag.title, "duration" to tag.duration,
-                    "format" to ext, "size" to entry.size, "createdTime" to entry.time) })
+                    "filename" to entry.name, "artist" to tag.artist, "album" to tag.album,
+                    "format" to ext, "size" to entry.size, "createdAt" to entry.time, "modifiedAt" to entry.time) })
             }
         }
         return result

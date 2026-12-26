@@ -112,7 +112,7 @@ impl BiliHttpClient {
             .user_agent(USER_AGENT_STR)
             .connect_timeout(Duration::from_secs(12));
         if loopback {
-            builder = builder.no_proxy();
+            builder = builder.no_proxy().timeout(Duration::from_secs(10));
         } else {
             builder = builder.cookie_provider(self.cookie_store.clone());
             if let Some(proxy) = configured_proxy(&self.proxy.read()) {

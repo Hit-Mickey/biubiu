@@ -107,10 +107,10 @@ extern "system" fn Java_com_hitmickey_biubiu_PhoneControls_command(
     }
 }
 
-pub fn sync_media(s: &NativeAudioStateSnapshot) {
+pub fn sync_media(s: &NativeAudioStateSnapshot, mix: bool) {
     notify(
         "syncMedia",
-        &json!({"playing":s.is_playing, "title":s.title, "artist":s.artist,
+        &json!({"playing":s.is_playing, "title":s.title, "artist":s.artist, "mixWithOtherApps":mix,
         "duration":s.duration, "position":s.current_time, "rate":s.rate, "hasTrack":!s.src.is_empty()}),
     );
 }
@@ -144,11 +144,6 @@ pub async fn dialog_select_directory(title: Option<String>) -> Result<Option<Str
 }
 
 #[tauri::command]
-pub async fn local_music_scan(dirs: Vec<String>) -> Result<Value, String> {
-    call("scan", json!({"dirs": dirs})).await
-}
-
-#[tauri::command]
 pub async fn local_music_resolve(
     state: State<'_, Arc<AppState>>,
     ids: Vec<String>,
@@ -156,18 +151,6 @@ pub async fn local_music_resolve(
     call(
         "scan",
         json!({"dirs":state.storage.get_local_music_dirs(),"ids":ids}),
-    )
-    .await
-}
-
-#[tauri::command]
-pub async fn local_music_delete_file(
-    state: State<'_, Arc<AppState>>,
-    file_path: String,
-) -> Result<bool, String> {
-    call(
-        "deleteDocument",
-        json!({"uri":file_path,"dirs":state.storage.get_local_music_dirs()}),
     )
     .await
 }

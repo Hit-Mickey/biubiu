@@ -7,7 +7,12 @@ import { immer } from "zustand/middleware/immer";
 import { shallow } from "zustand/shallow";
 
 import { isTauriRuntime } from "@/bridge/env";
-import { NativeAudioAdapter, syncNativeMetadata, syncNativeQueue } from "@/bridge/native-audio";
+import {
+  NativeAudioAdapter,
+  type NativeAudioStateSnapshot,
+  syncNativeMetadata,
+  syncNativeQueue,
+} from "@/bridge/native-audio";
 import { getPlayModeList, PlayMode } from "@/common/constants/audio";
 import { getAudioUrl, getDashUrl, isUrlValid } from "@/common/utils/audio";
 import log from "@/common/utils/logger";
@@ -291,6 +296,13 @@ const createAudio = (): HTMLAudioElement => {
 };
 
 export const audio = createAudio();
+
+// A persisted queue may outlive both the audio cache and the loopback server.
+// Only the list and track IDs are stable across application sessions.
+function playbackUrl(item: PlayData) {
+  if (item.source === "webdav" && item.webDavListId) return webDavMediaUrl("audio", item.webDavListId, item.id);
+  return item.audioUrl;
+}
 let suppressNativeTrackSwitch = false;
 let nativeQueueSyncTimer: number | undefined;
 let nativeTrackEventUnlisten: (() => void) | undefined;
@@ -313,7 +325,7 @@ function scheduleNativeQueueSync() {
         aid: item.aid?.toString(),
         cid: item.cid,
         sid: item.sid,
-        audioUrl: item.audioUrl,
+        audioUrl: playbackUrl(item),
         cover: item.cover,
         ownerName: item.ownerName,
         pageTitle: item.pageTitle,
@@ -442,18 +454,13 @@ export const usePlayList = create<State & Action>()(
       const ensureAudioSrcValid = async () => {
         const { playId, list } = get();
         const currentPlayItem = list.find(item => item.id === playId);
-        if (
-          currentPlayItem?.audioUrl &&
-          (!isBilibiliSource(currentPlayItem.source) || isUrlValid(currentPlayItem.audioUrl))
-        ) {
-          if (audio.src !== currentPlayItem.audioUrl) {
-            audio.src = currentPlayItem.audioUrl;
-          } else if (currentPlayItem.source === "webdav" && audio.error) {
-            audio.load();
-          }
-          const currentTime = usePlayProgress.getState().currentTime;
-          if (typeof currentTime === "number" && currentTime > 0) {
-            audio.currentTime = currentTime;
+        const url = currentPlayItem && playbackUrl(currentPlayItem);
+        if (currentPlayItem && url && (!isBilibiliSource(currentPlayItem.source) || isUrlValid(url))) {
+          if (audio.src !== url || audio.error) {
+            const currentTime = usePlayProgress.getState().currentTime;
+            if (audio.src !== url) audio.src = url;
+            else audio.load();
+            if (currentTime > 0) audio.currentTime = currentTime;
           }
           return;
         }
@@ -562,6 +569,9 @@ export const usePlayList = create<State & Action>()(
                 ).invoke("store_get", { name: "playback-resume" })) as
                   | {
                       playId?: string;
+                      webDavListId?: string;
+                      title?: string;
+                      duration?: number;
                       position: number;
                       volume: number;
                       isMuted: boolean;
@@ -569,18 +579,40 @@ export const usePlayList = create<State & Action>()(
                       rate: number;
                     }
                   | undefined;
-                if (resume?.playId && get().list.some(item => item.id === resume.playId)) {
+                if (resume?.playId && resume.webDavListId && !get().list.length) {
+                  const { playId: id, webDavListId, duration, title } = resume;
+                  set({
+                    list: [
+                      {
+                        source: "webdav",
+                        type: "audio",
+                        id,
+                        webDavListId,
+                        title: title || "WebDAV 歌曲",
+                        duration,
+                        audioUrl: webDavMediaUrl("audio", webDavListId, id),
+                      },
+                    ],
+                  });
+                }
+                const savedTrack = get().list.find(item => item.id === resume?.playId);
+                if (resume?.playId && savedTrack) {
                   suppressNativeTrackSwitch = true;
                   try {
+                    const duration =
+                      savedTrack.duration || (get().playId === resume.playId ? get().duration : undefined);
+                    const position =
+                      resume.position >= 0 && (!duration || resume.position < duration) ? resume.position : 0;
                     set({
                       playId: resume.playId,
+                      duration,
                       volume: resume.volume,
                       isMuted: resume.isMuted,
                       playMode: resume.playMode,
                       rate: resume.rate,
                     });
-                    usePlayProgress.getState().setCurrentTime(resume.position);
-                    localStorage.setItem("play-current-time", String(resume.position));
+                    usePlayProgress.getState().setCurrentTime(position);
+                    localStorage.setItem("play-current-time", String(position));
                   } finally {
                     suppressNativeTrackSwitch = false;
                   }
@@ -589,32 +621,34 @@ export const usePlayList = create<State & Action>()(
               if (!nativeTrackEventUnlisten) {
                 void import("@tauri-apps/api/event")
                   .then(({ listen }) =>
-                    listen<{ playId?: string; playMode?: number; volume?: number; muted?: boolean }>(
-                      "audio://track-changed",
-                      event => {
-                        const payload = event.payload;
-                        if (!payload) return;
-                        suppressNativeTrackSwitch = true;
-                        try {
-                          usePlayList.setState(state => {
-                            if (payload.playId && state.list.some(i => i.id === payload.playId)) {
-                              state.playId = payload.playId;
-                            }
-                            if (
-                              typeof payload.playMode === "number" &&
-                              payload.playMode >= 1 &&
-                              payload.playMode <= 4
-                            ) {
-                              state.playMode = payload.playMode as PlayMode;
-                            }
-                            if (typeof payload.volume === "number") state.volume = payload.volume;
-                            if (typeof payload.muted === "boolean") state.isMuted = payload.muted;
-                          });
-                        } finally {
-                          suppressNativeTrackSwitch = false;
-                        }
-                      },
-                    ),
+                    listen<NativeAudioStateSnapshot>("audio://track-changed", event => {
+                      const payload = event.payload;
+                      if (!payload) return;
+                      const changed =
+                        payload.playId &&
+                        payload.playId !== get().playId &&
+                        get().list.some(i => i.id === payload.playId);
+                      if (changed && audio instanceof NativeAudioAdapter && !audio.adoptSnapshot(payload)) return;
+                      suppressNativeTrackSwitch = true;
+                      try {
+                        usePlayList.setState(state => {
+                          if (changed) {
+                            state.playId = payload.playId;
+                            state.duration =
+                              payload.duration || state.list.find(item => item.id === payload.playId)?.duration;
+                            state.isPlaying = payload.isPlaying;
+                          }
+                          if (typeof payload.playMode === "number" && payload.playMode >= 1 && payload.playMode <= 4) {
+                            state.playMode = payload.playMode as PlayMode;
+                          }
+                          if (typeof payload.volume === "number") state.volume = payload.volume;
+                          if (typeof payload.muted === "boolean") state.isMuted = payload.muted;
+                        });
+                        if (changed) usePlayProgress.getState().setCurrentTime(payload.currentTime);
+                      } finally {
+                        suppressNativeTrackSwitch = false;
+                      }
+                    }),
                   )
                   .then(fn => {
                     nativeTrackEventUnlisten = fn;
@@ -730,7 +764,7 @@ export const usePlayList = create<State & Action>()(
                 }
               });
               navigator.mediaSession.setActionHandler("seekto", details => {
-                if (details.seekTime) get().seek(Math.round(details.seekTime * 100) / 100);
+                if (details.seekTime != null) get().seek(Math.round(details.seekTime * 100) / 100);
                 updatePositionState();
               });
               navigator.mediaSession.setActionHandler("seekbackward", details => {
@@ -829,11 +863,9 @@ export const usePlayList = create<State & Action>()(
           }
 
           if (audio.paused) {
-            set(state => {
-              state.isPlaying = true;
-            });
+            const id = get().playId;
             await ensureAudioSrcValid();
-            await playAudioSafely();
+            if (id === get().playId) await playAudioSafely();
           } else {
             audio.pause();
             set(state => {
@@ -855,7 +887,7 @@ export const usePlayList = create<State & Action>()(
           if (matchesRequestedTrack(currentItem, item)) {
             if (audio.paused) {
               await ensureAudioSrcValid();
-              await playAudioSafely();
+              if (get().playId === playId) await playAudioSafely();
             }
             return;
           }
@@ -895,6 +927,7 @@ export const usePlayList = create<State & Action>()(
         playListItem: async (id: string) => {
           pausedForSleep = false;
           if (get().playId === id) {
+            if (audio.paused) await get().togglePlay();
             return;
           }
 
@@ -1270,7 +1303,10 @@ async function updateWebDavPlaybackInfo(item: PlayData) {
         queued.title = metadata.title;
         queued.ownerName = metadata.artist;
         queued.cover = cover;
-        queued.duration = metadata.duration;
+        if (metadata.duration && metadata.duration > 0) {
+          queued.duration = metadata.duration;
+          if (state.playId === item.id && !(audio.duration > 0)) state.duration = metadata.duration;
+        }
         queued.isLossless = metadata.lossless;
       }
     });
@@ -1365,7 +1401,6 @@ usePlayList.subscribe(async (state, prevState) => {
 
     if (audio && !audio.paused) {
       audio.pause();
-      audio.currentTime = 0;
     }
     // 切换歌曲
     if (state.playId) {
@@ -1382,8 +1417,13 @@ usePlayList.subscribe(async (state, prevState) => {
           void beginPlayReport(playItem);
         }
       }
-      if (playItem?.source === "webdav" && playItem.audioUrl) {
-        resetAudioAndPlay(playItem.audioUrl);
+      if (playItem?.source === "webdav") {
+        const url = playbackUrl(playItem);
+        if (!url) {
+          toastError("未找到 WebDAV 歌曲所属的远程列表");
+          return;
+        }
+        resetAudioAndPlay(url);
         void updateWebDavPlaybackInfo(playItem);
         return;
       }

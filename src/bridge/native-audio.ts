@@ -4,6 +4,7 @@ import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { isTauriRuntime } from "./env";
 
 export interface NativeAudioStateSnapshot {
+  timeline: number;
   src: string;
   isPlaying: boolean;
   currentTime: number;
@@ -105,6 +106,8 @@ export class NativeAudioAdapter {
   private _pendingSeek: number | null = null;
   private _loadSeq = 0;
   private _playSeq = 0;
+  private _seekSeq = 0;
+  private _timeline = 0;
 
   constructor() {
     if (isTauriRuntime()) {
@@ -115,19 +118,17 @@ export class NativeAudioAdapter {
   private async attachEvents() {
     const unState = await listen<NativeAudioStateSnapshot>("audio://state", event => {
       const snap = event.payload;
-      if (!snap) return;
+      if (!snap?.src || snap.src !== this._src || snap.timeline < this._timeline) return;
+      this._timeline = snap.timeline;
       this._backendSrc = snap.src;
-      if (!snap.src || snap.src !== this._src) return;
 
       const prevPaused = this._paused;
       const prevDuration = this._duration;
 
-      if (snap.src !== undefined) {
-        this._src = snap.src;
+      if (!this._seeking && this._pendingSeek === null) {
+        this._baseTime = Number.isFinite(snap.currentTime) ? snap.currentTime : 0;
+        this._basePerfMs = performance.now();
       }
-      this._baseTime = Number.isFinite(snap.currentTime) ? snap.currentTime : 0;
-      this._basePerfMs = performance.now();
-      this._seeking = false;
 
       if (Number.isFinite(snap.duration) && snap.duration > 0) {
         this._duration = snap.duration;
@@ -155,21 +156,32 @@ export class NativeAudioAdapter {
       this.emit("timeupdate");
     });
 
-    const unProgress = await listen<{ currentTime: number; duration: number }>("audio://progress", event => {
-      if (!this._src || this._backendSrc !== this._src) return;
-      const { currentTime, duration } = event.payload;
-      if (!this._seeking && Number.isFinite(currentTime)) {
-        this._baseTime = currentTime;
-        this._basePerfMs = performance.now();
-      }
-      if (Number.isFinite(duration) && duration > 0 && duration !== this._duration) {
-        this._duration = duration;
-        this.emit("durationchange");
-      }
-      this.emit("timeupdate");
-    });
+    const unProgress = await listen<{ currentTime: number; duration: number; timeline: number }>(
+      "audio://progress",
+      event => {
+        if (
+          this._paused ||
+          this._seeking ||
+          !this._src ||
+          this._backendSrc !== this._src ||
+          event.payload.timeline !== this._timeline
+        )
+          return;
+        const { currentTime, duration } = event.payload;
+        if (Number.isFinite(currentTime)) {
+          this._baseTime = currentTime;
+          this._basePerfMs = performance.now();
+        }
+        if (Number.isFinite(duration) && duration > 0 && duration !== this._duration) {
+          this._duration = duration;
+          this.emit("durationchange");
+        }
+        this.emit("timeupdate");
+      },
+    );
 
-    const unEnded = await listen<{ looped?: boolean }>("audio://ended", event => {
+    const unEnded = await listen<{ looped?: boolean; timeline: number }>("audio://ended", event => {
+      if (!this._src || this._backendSrc !== this._src || event.payload.timeline !== this._timeline) return;
       if (event.payload?.looped) {
         this._baseTime = 0;
         this._basePerfMs = performance.now();
@@ -180,7 +192,8 @@ export class NativeAudioAdapter {
       this.emit("ended");
     });
 
-    const unError = await listen<{ code?: number; message?: string }>("audio://error", event => {
+    const unError = await listen<{ code?: number; message?: string; timeline: number }>("audio://error", event => {
+      if (!this._src || this._backendSrc !== this._src || event.payload.timeline !== this._timeline) return;
       this._error = {
         code: event.payload?.code ?? 2,
         message: event.payload?.message ?? "Audio playback failed",
@@ -196,21 +209,34 @@ export class NativeAudioAdapter {
     if (!isTauriRuntime()) return null;
     try {
       const snap = await invoke<NativeAudioStateSnapshot>("audio_get_state");
+      if (!this.adoptSnapshot(snap)) return null;
       this._hydrated = true;
-      this._backendSrc = snap.src;
-      if (snap.src) this._src = snap.src;
-      this._paused = !snap.isPlaying;
-      this._baseTime = snap.currentTime || 0;
-      this._basePerfMs = performance.now();
-      this._duration = snap.duration > 0 ? snap.duration : Number.NaN;
-      this._volume = snap.volume;
-      this._muted = snap.muted;
-      this._rate = snap.rate || 1;
-      this._loop = snap.looping;
       return snap;
     } catch {
       return null;
     }
+  }
+
+  /** Adopt a track started by native background playback without restarting it. */
+  adoptSnapshot(snap: NativeAudioStateSnapshot) {
+    if (snap.timeline < this._timeline) return false;
+    this._loadSeq++;
+    this._playSeq++;
+    this._seekSeq++;
+    this._timeline = snap.timeline;
+    this._src = this._backendSrc = snap.src;
+    this._error = null;
+    this._pendingSeek = null;
+    this._seeking = false;
+    this._paused = !snap.isPlaying;
+    this._baseTime = snap.currentTime || 0;
+    this._basePerfMs = performance.now();
+    this._duration = snap.duration > 0 ? snap.duration : Number.NaN;
+    this._volume = snap.volume;
+    this._muted = snap.muted;
+    this._rate = snap.rate || 1;
+    this._loop = snap.looping;
+    return true;
   }
 
   get isHydrated() {
@@ -225,6 +251,12 @@ export class NativeAudioAdapter {
     const next = value || "";
     if (next === this._src && next !== "") return;
     this._src = next;
+    this._backendSrc = "";
+    this._paused = true;
+    this._baseTime = 0;
+    this._seeking = false;
+    this._pendingSeek = null;
+    this._seekSeq++;
     this._duration = Number.NaN;
     this._error = null;
     this._loadSeq += 1;
@@ -256,7 +288,7 @@ export class NativeAudioAdapter {
     if (this._paused || this._seeking || !this._src) {
       return this._baseTime;
     }
-    const elapsedSec = Math.max(0, (performance.now() - this._basePerfMs) / 1000) * this._rate;
+    const elapsedSec = Math.min(0.2, Math.max(0, (performance.now() - this._basePerfMs) / 1000)) * this._rate;
     const estimated = this._baseTime + elapsedSec;
     if (Number.isFinite(this._duration) && this._duration > 0) {
       return Math.min(this._duration, estimated);
@@ -270,19 +302,21 @@ export class NativeAudioAdapter {
     this._basePerfMs = performance.now();
     this._pendingSeek = sec;
     if (!this._src || this._src !== this._backendSrc) return;
-    const loadSeq = this._loadSeq;
+    const seekSeq = ++this._seekSeq;
     this._seeking = true;
-    void invoke("audio_seek", { positionSecs: sec })
+    void invoke("audio_seek", { positionSecs: sec, src: this._src })
       .then(() => {
-        if (loadSeq !== this._loadSeq) return;
+        if (seekSeq !== this._seekSeq) return;
         this._seeking = false;
         this._pendingSeek = null;
+        this._basePerfMs = performance.now();
         this.emit("seeked");
         this.emit("timeupdate");
       })
       .catch(() => {
-        if (loadSeq === this._loadSeq) {
+        if (seekSeq === this._seekSeq) {
           this._seeking = false;
+          this._pendingSeek = null;
         }
       });
   }
@@ -338,16 +372,7 @@ export class NativeAudioAdapter {
   }
 
   removeAttribute(name: string) {
-    if (name === "src") {
-      this._src = "";
-      this._paused = true;
-      this._baseTime = 0;
-      this._duration = Number.NaN;
-      this._error = null;
-      this._loadSeq += 1;
-      this._playSeq += 1;
-      void invoke("audio_stop").catch(() => undefined);
-    }
+    if (name === "src") this.src = "";
   }
 
   load() {
@@ -365,6 +390,7 @@ export class NativeAudioAdapter {
     }
     const loadSeq = this._loadSeq;
     const playSeq = ++this._playSeq;
+    const seekSeq = this._seekSeq;
     const seekSec = this._pendingSeek ?? (this._baseTime > 0 ? this._baseTime : 0);
     this._pendingSeek = null;
     try {
@@ -376,13 +402,18 @@ export class NativeAudioAdapter {
         rate: this._rate,
         looping: this._loop,
       });
-      if (loadSeq !== this._loadSeq || playSeq !== this._playSeq) return;
+      if (loadSeq !== this._loadSeq || playSeq !== this._playSeq || snap.timeline < this._timeline) return;
+      this._timeline = snap.timeline;
       this._error = null;
       this._backendSrc = snap.src;
       const started = this._paused && snap.isPlaying;
       this._paused = !snap.isPlaying;
-      this._baseTime = snap.currentTime;
-      this._basePerfMs = performance.now();
+      if (seekSeq === this._seekSeq && this._pendingSeek === null) {
+        this._baseTime = snap.currentTime;
+        this._basePerfMs = performance.now();
+      } else if (!this._seeking && this._pendingSeek !== null) {
+        this.currentTime = this._pendingSeek;
+      }
       if (Number.isFinite(snap.duration) && snap.duration > 0) {
         this._duration = snap.duration;
         this.emit("durationchange");

@@ -81,7 +81,7 @@ const LocalMusicItemRow = ({
             {typeof data.duration === "number" ? formatDuration(Math.round(data.duration)) : "-"}
           </div>
           <div className="text-foreground-500 flex justify-end text-xs">
-            {data.createdTime ? formatMillisecond(data.createdTime) : "-"}
+            {data.createdAt ? formatMillisecond(data.createdAt) : "-"}
           </div>
           <div
             className="flex h-full items-center justify-end"

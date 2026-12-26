@@ -50,7 +50,12 @@ class PlaybackService : Service() {
         focus = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN)
             .setAudioAttributes(AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_MEDIA)
                 .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC).build())
-            .setOnAudioFocusChangeListener { if (it < 0) PhoneControls.command(2, 0) }.build()
+            .setOnAudioFocusChangeListener { change ->
+                if (focused && !snapshot.optBoolean("mixWithOtherApps", true) &&
+                    (change == AudioManager.AUDIOFOCUS_LOSS || change == AudioManager.AUDIOFOCUS_LOSS_TRANSIENT)) {
+                    PhoneControls.command(2, 0)
+                }
+            }.build()
         session = MediaSession(this, "BiuBiu").apply {
             setCallback(object : MediaSession.Callback() {
                 override fun onPlay() = PhoneControls.command(1, 0)
@@ -100,7 +105,10 @@ class PlaybackService : Service() {
         startForeground(ID, notification)
         if (playing) {
             if (!wake.isHeld) wake.acquire()
-            if (!focused) {
+            if (snapshot.optBoolean("mixWithOtherApps", true)) {
+                if (focused) audio.abandonAudioFocusRequest(focus)
+                focused = false
+            } else if (!focused) {
                 focused = audio.requestAudioFocus(focus) == AudioManager.AUDIOFOCUS_REQUEST_GRANTED
                 if (!focused) PhoneControls.command(2, 0)
             }

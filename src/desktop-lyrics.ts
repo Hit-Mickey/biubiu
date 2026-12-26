@@ -107,6 +107,7 @@ let wantedId: string | undefined;
 let trackKey: string | undefined;
 let reading = false;
 let receivedState = false;
+let timeline = 0;
 let revision = 0;
 let currentTime = 0;
 let playing = false;
@@ -168,6 +169,8 @@ async function loadTrack(id: string) {
 }
 
 function onPlayback(snap: NativeAudioStateSnapshot) {
+  if (snap.timeline < timeline) return;
+  timeline = snap.timeline;
   receivedState = true;
   currentTime = snap.currentTime;
   playing = snap.isPlaying;
@@ -187,7 +190,8 @@ function onPlayback(snap: NativeAudioStateSnapshot) {
 const unsubscribeState = bridge.onState(onWindowState);
 const subscriptions = Promise.all([
   listen<NativeAudioStateSnapshot>("audio://state", ev => onPlayback(ev.payload)),
-  listen<{ currentTime: number }>("audio://progress", ev => {
+  listen<{ currentTime: number; timeline: number }>("audio://progress", ev => {
+    if (!playing || ev.payload.timeline !== timeline) return;
     currentTime = ev.payload.currentTime;
     paint();
   }),

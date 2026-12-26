@@ -49,6 +49,7 @@ pub struct PlayRequest {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct NativeAudioStateSnapshot {
+    pub timeline: u64,
     pub src: String,
     pub is_playing: bool,
     pub current_time: f64,
@@ -136,6 +137,7 @@ pub struct MiniCommandPayload {
 }
 
 struct PcmBuffer {
+    decoder_active: bool,
     /// Interleaved stereo f32 samples (L, R, L, R...)
     samples: VecDeque<f32>,
     src_sample_rate: u32,
@@ -146,6 +148,7 @@ struct PcmBuffer {
 impl PcmBuffer {
     fn new() -> Self {
         Self {
+            decoder_active: false,
             samples: VecDeque::with_capacity(96_000),
             src_sample_rate: 48_000,
             frac_pos: 0.0,
@@ -169,6 +172,8 @@ struct SharedAudioCore {
     rate_bits: AtomicU32,
     looping: AtomicBool,
     generation: AtomicU64,
+    // Unlike the decoder generation, the timeline also changes on in-place seeks.
+    timeline: AtomicU64,
     /// Current playback position in milliseconds
     position_ms: AtomicU64,
     /// Total duration in milliseconds (0 if unknown)
@@ -190,6 +195,7 @@ impl SharedAudioCore {
             rate_bits: AtomicU32::new(1.0_f32.to_bits()),
             looping: AtomicBool::new(false),
             generation: AtomicU64::new(0),
+            timeline: AtomicU64::new(0),
             position_ms: AtomicU64::new(0),
             duration_ms: AtomicU64::new(0),
             seek_target_ms: AtomicU64::new(u64::MAX),
@@ -220,6 +226,8 @@ pub struct AudioEngineHandle {
     pub lyrics: crate::lyrics::PlaybackLyrics,
     pub sleep_deadline: AtomicU64,
     pub reporter: crate::play_report::PlayReporter,
+    #[cfg(target_os = "android")]
+    pub mix_with_other_apps: AtomicBool,
     http: Arc<BiliHttpClient>,
     webdav: Arc<WebDavManager>,
     storage: Arc<StorageManager>,
@@ -261,6 +269,15 @@ impl AudioEngineHandle {
             lyrics: Default::default(),
             sleep_deadline: AtomicU64::new(0),
             reporter: crate::play_report::PlayReporter::new(http.clone(), &storage),
+            #[cfg(target_os = "android")]
+            mix_with_other_apps: AtomicBool::new(
+                storage
+                    .read_json("app-settings")
+                    .ok()
+                    .flatten()
+                    .and_then(|s| s.pointer("/appSettings/mixWithOtherApps")?.as_bool())
+                    .unwrap_or(true),
+            ),
             http,
             webdav,
             storage,
@@ -376,11 +393,12 @@ impl AudioEngineHandle {
                             && last_progress.elapsed() >= Duration::from_millis(200)
                         {
                             last_progress = Instant::now();
+                            let timeline = engine.core.timeline.load(Ordering::SeqCst);
                             let cur = engine.core.current_secs();
                             let dur = engine.core.duration_secs();
                             let _ = app.emit(
                                 "audio://progress",
-                                serde_json::json!({ "currentTime": cur, "duration": dur }),
+                                serde_json::json!({ "timeline": timeline, "currentTime": cur, "duration": dur }),
                             );
                         }
 
@@ -525,6 +543,7 @@ impl AudioEngineHandle {
         };
 
         NativeAudioStateSnapshot {
+            timeline: self.core.timeline.load(Ordering::SeqCst),
             src: self.current_src.read().clone(),
             is_playing: self.core.is_playing.load(Ordering::Relaxed),
             current_time: self.core.current_secs(),
@@ -547,7 +566,7 @@ impl AudioEngineHandle {
         if let Some(app) = self.app_handle.read().as_ref() {
             let _ = app.emit("audio://state", &snap);
             #[cfg(target_os = "android")]
-            crate::android::sync_media(&snap);
+            crate::android::sync_media(&snap, self.mix_with_other_apps.load(Ordering::Relaxed));
             #[cfg(target_os = "windows")]
             crate::thumbar::update_thumbar_state(app, snap.is_playing);
         }
@@ -632,12 +651,24 @@ impl AudioEngineHandle {
     }
 
     pub fn save_progress(&self) {
-        if self.current_src.read().is_empty() {
+        let snap = self.get_state();
+        if snap.src.is_empty() {
             return;
         }
-        let snap = self.get_state();
-        let data = serde_json::json!({ "playId": snap.play_id, "position": snap.current_time,
+        let mut data = serde_json::json!({ "playId": snap.play_id, "position": snap.current_time,
             "volume": snap.volume, "isMuted": snap.muted, "playMode": snap.play_mode, "rate": snap.rate });
+        // Queue IPC can lag a track switch. The logical source identifies the
+        // actual decoder even if the WebView queue is gone on the next launch.
+        if let Some((list, track)) = snap
+            .src
+            .strip_prefix("biu-webdav://audio/")
+            .and_then(|s| s.split_once('/'))
+        {
+            data["playId"] = track.into();
+            data["webDavListId"] = list.into();
+            data["title"] = snap.title.into();
+            data["duration"] = snap.duration.into();
+        }
         let _ = self.storage.write_json("playback-resume", &data);
     }
 
@@ -649,10 +680,10 @@ impl AudioEngineHandle {
 
     pub fn pause(&self) {
         self.reserve_play();
+        self.core.is_playing.store(false, Ordering::SeqCst);
         self.reporter
             .finish(false, self.core.current_secs(), self.core.duration_secs());
         self.save_progress();
-        self.core.is_playing.store(false, Ordering::SeqCst);
         self.emit_state();
     }
 
@@ -660,13 +691,16 @@ impl AudioEngineHandle {
         self.reserve_play();
         self.reporter
             .finish(true, self.core.current_secs(), self.core.duration_secs());
-        self.core.generation.fetch_add(1, Ordering::SeqCst);
         self.core.is_playing.store(false, Ordering::SeqCst);
-        self.core.position_ms.store(0, Ordering::SeqCst);
-        self.core.duration_ms.store(0, Ordering::SeqCst);
-        *self.current_src.write() = String::new();
         {
             let mut pcm = self.core.pcm.lock();
+            self.core.generation.fetch_add(1, Ordering::SeqCst);
+            self.core.timeline.fetch_add(1, Ordering::SeqCst);
+            self.core.position_ms.store(0, Ordering::SeqCst);
+            self.core.duration_ms.store(0, Ordering::SeqCst);
+            self.core.seek_target_ms.store(u64::MAX, Ordering::SeqCst);
+            *self.current_src.write() = String::new();
+            pcm.decoder_active = false;
             pcm.clear();
             self.core.pcm_cv.notify_all();
         }
@@ -678,11 +712,19 @@ impl AudioEngineHandle {
     }
 
     pub fn seek(&self, position_secs: f64) {
-        let clamped_ms = (position_secs.max(0.0) * 1000.0).round() as u64;
-        self.core.position_ms.store(clamped_ms, Ordering::SeqCst);
-        self.core.seek_target_ms.store(clamped_ms, Ordering::SeqCst);
+        self.seek_source(position_secs, None);
+    }
+
+    pub fn seek_source(&self, position_secs: f64, src: Option<&str>) {
         {
             let mut pcm = self.core.pcm.lock();
+            if src.is_some_and(|s| s != *self.current_src.read()) {
+                return;
+            }
+            let clamped_ms = (position_secs.max(0.0) * 1000.0).round() as u64;
+            self.core.timeline.fetch_add(1, Ordering::SeqCst);
+            self.core.position_ms.store(clamped_ms, Ordering::SeqCst);
+            self.core.seek_target_ms.store(clamped_ms, Ordering::SeqCst);
             pcm.clear();
             self.core.pcm_cv.notify_all();
         }
@@ -715,38 +757,51 @@ impl AudioEngineHandle {
         self.core.looping.store(looping, Ordering::Relaxed);
 
         let same_src = *self.current_src.read() == src && !src.is_empty();
-        let has_active_decoder = {
+        let resume = {
             let pcm = self.core.pcm.lock();
-            !pcm.eof
-                && (!pcm.samples.is_empty() || self.core.duration_ms.load(Ordering::Relaxed) > 0)
+            let resume = same_src
+                && pcm.decoder_active
+                && (!pcm.eof || !pcm.samples.is_empty())
+                && (start_secs - self.core.current_secs()).abs() < 1.2;
+            if resume {
+                self.core.is_playing.store(true, Ordering::SeqCst);
+                self.core.pcm_cv.notify_all();
+            }
+            resume
         };
 
-        if same_src && has_active_decoder && (start_secs - self.core.current_secs()).abs() < 1.2 {
-            self.core.is_playing.store(true, Ordering::SeqCst);
-            self.core.pcm_cv.notify_all();
+        if resume {
             self.emit_state();
             return Ok(self.get_state());
         }
 
         self.reporter
             .finish(true, self.core.current_secs(), self.core.duration_secs());
-        let gen = self.core.generation.fetch_add(1, Ordering::SeqCst) + 1;
-        *self.current_src.write() = src.clone();
-        let start_ms = (start_secs.max(0.0) * 1000.0).round() as u64;
-        self.core.position_ms.store(start_ms, Ordering::SeqCst);
-        self.core.duration_ms.store(0, Ordering::SeqCst);
-        self.core.seek_target_ms.store(u64::MAX, Ordering::SeqCst);
-        self.core.is_playing.store(true, Ordering::SeqCst);
-        {
+        let gen = {
             let mut pcm = self.core.pcm.lock();
+            let gen = self.core.generation.fetch_add(1, Ordering::SeqCst) + 1;
+            self.core.timeline.fetch_add(1, Ordering::SeqCst);
+            *self.current_src.write() = src.clone();
+            let start_ms = (start_secs.max(0.0) * 1000.0).round() as u64;
+            self.core.position_ms.store(start_ms, Ordering::SeqCst);
+            self.core.duration_ms.store(0, Ordering::SeqCst);
+            self.core.seek_target_ms.store(u64::MAX, Ordering::SeqCst);
+            self.core.is_playing.store(true, Ordering::SeqCst);
+            pcm.decoder_active = false;
             pcm.clear();
             self.core.pcm_cv.notify_all();
-        }
+            gen
+        };
 
         drop(active);
         let engine = self.clone();
         let ready = Arc::new((Mutex::new(None::<Result<f64, String>>), Condvar::new()));
         let ready_clone = ready.clone();
+        let timeout = if src.starts_with("biu-webdav://") {
+            35
+        } else {
+            12
+        };
 
         std::thread::Builder::new()
             .name(format!("biubiu-decode-{gen}"))
@@ -760,27 +815,42 @@ impl AudioEngineHandle {
         let wait_res = cv.wait_while_for(
             &mut guard,
             |result| result.is_none(),
-            Duration::from_secs(12),
+            Duration::from_secs(timeout),
         );
+        // A decoder signals readiness while holding the PCM lock. Never keep
+        // the ready lock while waiting on a competing play request or PCM.
+        let result = guard.take();
+        drop(guard);
+        let active = self.play_request.lock();
         if self.core.generation.load(Ordering::SeqCst) != gen {
             return Err("play interrupted".to_string());
         }
-        if wait_res.timed_out() && guard.is_none() {
-            self.stop();
+        if wait_res.timed_out() && result.is_none() {
+            self.core.generation.fetch_add(1, Ordering::SeqCst);
+            self.core.is_playing.store(false, Ordering::SeqCst);
+            self.core.pcm.lock().decoder_active = false;
+            self.emit_state();
+            if *active != request {
+                return Err("play interrupted".into());
+            }
             return Err("音频加载超时".to_string());
         }
-        match guard.take() {
+        match result {
             Some(Ok(dur)) => {
                 if dur > 0.0 {
                     self.core
                         .duration_ms
                         .store((dur * 1000.0).round() as u64, Ordering::SeqCst);
                 }
+                if self.current_src.read().starts_with("biu-webdav://audio/") {
+                    self.save_progress();
+                }
                 self.emit_state();
                 Ok(self.get_state())
             }
             Some(Err(err)) => {
                 self.core.is_playing.store(false, Ordering::SeqCst);
+                self.core.pcm.lock().decoder_active = false;
                 self.emit_state();
                 Err(err)
             }
@@ -935,16 +1005,7 @@ impl AudioEngineHandle {
 
     fn emit_track_changed(&self) {
         if let Some(app) = self.app_handle.read().as_ref() {
-            let q = self.queue.read();
-            let _ = app.emit(
-                "audio://track-changed",
-                serde_json::json!({
-                    "playId": q.play_id,
-                    "playMode": q.play_mode,
-                    "volume": self.core.volume(),
-                    "muted": self.core.muted.load(Ordering::Relaxed),
-                }),
-            );
+            let _ = app.emit("audio://track-changed", self.get_state());
         }
     }
 
@@ -1003,7 +1064,17 @@ impl AudioEngineHandle {
         }
     }
 
-    fn on_track_ended(self: &Arc<Self>) {
+    fn on_track_ended(self: &Arc<Self>, gen: u64) {
+        let timeline = {
+            let mut pcm = self.core.pcm.lock();
+            if self.core.generation.load(Ordering::SeqCst) != gen {
+                return;
+            }
+            pcm.decoder_active = false;
+            self.core.is_playing.store(false, Ordering::SeqCst);
+            self.core.timeline.load(Ordering::SeqCst)
+        };
+        self.emit_state();
         self.record_completion();
         let has_main = self
             .app_handle
@@ -1016,7 +1087,10 @@ impl AudioEngineHandle {
         let has_main = has_main && crate::android::foreground();
         if has_main {
             if let Some(app) = self.app_handle.read().as_ref() {
-                let _ = app.emit("audio://ended", serde_json::json!({ "looped": false }));
+                let _ = app.emit(
+                    "audio://ended",
+                    serde_json::json!({ "looped": false, "timeline":timeline }),
+                );
             }
             return;
         }
@@ -1185,7 +1259,16 @@ impl AudioEngineHandle {
 
     async fn resolve_track_audio_url(&self, track: &NativeQueueTrack) -> Option<String> {
         let src_kind = track.source.as_deref().unwrap_or("online");
-        if src_kind == "local" || src_kind == "webdav" {
+        if src_kind == "webdav" {
+            if let Some(id) = track.web_dav_list_id.as_deref().filter(|id| !id.is_empty()) {
+                return Some(format!("biu-webdav://audio/{id}/{}", track.id));
+            }
+            return track
+                .audio_url
+                .clone()
+                .filter(|url| url.starts_with("biu-webdav://audio/"));
+        }
+        if src_kind == "local" {
             return track.audio_url.clone();
         }
         if let Some(ref existing) = track.audio_url {
@@ -1412,8 +1495,6 @@ fn open_output<T: cpal::SizedSample + cpal::FromSample<f32>>(
                 core.pcm_cv.notify_one();
             }
             let src_rate = pcm.src_sample_rate.max(1) as f64;
-            drop(pcm);
-
             if consumed_src_frames > 0.0 {
                 let exact_ms = consumed_src_frames / src_rate * 1000.0 + fractional_ms;
                 let delta_ms = exact_ms as u64;
@@ -1518,8 +1599,11 @@ fn open_media_source(engine: &AudioEngineHandle, src: &str) -> Result<OpenedMedi
         }
         let ver = track_version(&track);
         if cache_audio {
-            if let Some(cached) = engine.webdav.cached_audio_path(&ver) {
-                let file = File::open(&cached).map_err(|e| e.to_string())?;
+            if let Some((cached, file)) = engine
+                .webdav
+                .cached_audio_path(&ver, track.size)
+                .and_then(|path| File::open(&path).ok().map(|file| (path, file)))
+            {
                 return Ok((
                     Box::new(file),
                     hint,
@@ -1536,15 +1620,16 @@ fn open_media_source(engine: &AudioEngineHandle, src: &str) -> Result<OpenedMedi
             urlencoding::encode(track_id),
             state.media_token
         );
-        if cache_audio {
-            engine.webdav.cache_audio(client, track, ver);
-        }
-        let reader = HttpAudio::open(
+        let reader = HttpAudio::open_sized(
             engine.http.media_client(true)?,
             url.clone(),
             Default::default(),
+            track.size,
         )
         .map_err(|err| format!("无法读取 WebDAV 音频: {err}"))?;
+        if cache_audio {
+            engine.webdav.cache_audio(client, track, ver);
+        }
         return Ok((Box::new(reader), hint, Some(url)));
     }
 
@@ -1610,6 +1695,26 @@ fn open_media_source(engine: &AudioEngineHandle, src: &str) -> Result<OpenedMedi
     Err("不支持的音频源".to_string())
 }
 
+fn decoder_failed(engine: &AudioEngineHandle, gen: u64, message: String) {
+    let timeline = {
+        let mut pcm = engine.core.pcm.lock();
+        if engine.core.generation.load(Ordering::SeqCst) != gen {
+            return;
+        }
+        pcm.decoder_active = false;
+        engine.core.is_playing.store(false, Ordering::SeqCst);
+        engine.core.timeline.load(Ordering::SeqCst)
+    };
+    engine.save_progress();
+    engine.emit_state();
+    if let Some(app) = engine.app_handle.read().as_ref() {
+        let _ = app.emit(
+            "audio://error",
+            serde_json::json!({"code": 3, "message": message, "timeline":timeline}),
+        );
+    }
+}
+
 fn run_decoder_thread(
     engine: Arc<AudioEngineHandle>,
     gen: u64,
@@ -1673,7 +1778,14 @@ fn run_decoder_thread(
     let duration_secs = track
         .codec_params
         .n_frames
-        .map(|frames| frames as f64 / sample_rate.max(1) as f64)
+        .map(|frames| {
+            time_base
+                .map(|tb| {
+                    let time = tb.calc_time(frames);
+                    time.seconds as f64 + time.frac
+                })
+                .unwrap_or(frames as f64 / sample_rate.max(1) as f64)
+        })
         .unwrap_or(0.0);
 
     let mut decoder = match symphonia::default::get_codecs()
@@ -1690,49 +1802,48 @@ fn run_decoder_thread(
         }
     };
 
-    {
-        let mut pcm = engine.core.pcm.lock();
-        pcm.src_sample_rate = sample_rate;
-    }
-
-    if start_secs > 0.2 {
-        let whole = start_secs.floor() as u64;
-        let frac = start_secs - whole as f64;
-        let _ = format.seek(
-            SeekMode::Coarse,
-            SeekTo::Time {
-                time: Time::new(whole, frac),
-                track_id: Some(track_id),
-            },
-        );
-        decoder.reset();
-    }
-
-    signal_ready(Ok(duration_secs));
-
+    let mut started = false;
+    let mut initial_seek = (start_secs > 0.0).then_some(start_secs);
+    let mut discard_until = None;
     let mut sample_buf: Option<SampleBuffer<f32>> = None;
 
     loop {
-        if engine.core.generation.load(Ordering::SeqCst) != gen {
-            return;
-        }
-
-        let seek_ms = engine.core.seek_target_ms.swap(u64::MAX, Ordering::SeqCst);
-        if seek_ms != u64::MAX {
-            let secs = seek_ms as f64 / 1000.0;
+        let seek_ms = {
+            let _pcm = engine.core.pcm.lock();
+            if engine.core.generation.load(Ordering::SeqCst) != gen {
+                return;
+            }
+            engine.core.seek_target_ms.swap(u64::MAX, Ordering::SeqCst)
+        };
+        let seek = (seek_ms != u64::MAX)
+            .then_some(seek_ms as f64 / 1000.0)
+            .or(initial_seek.take());
+        if let Some(secs) = seek {
             let whole = secs.floor() as u64;
             let frac = secs - whole as f64;
-            if format
-                .seek(
-                    SeekMode::Coarse,
-                    SeekTo::Time {
-                        time: Time::new(whole, frac),
-                        track_id: Some(track_id),
-                    },
-                )
-                .is_ok()
-            {
-                decoder.reset();
+            match format.seek(
+                SeekMode::Accurate,
+                SeekTo::Time {
+                    time: Time::new(whole, frac),
+                    track_id: Some(track_id),
+                },
+            ) {
+                Ok(point) => {
+                    decoder.reset();
+                    discard_until = Some(point.required_ts);
+                }
+                Err(_) => {
+                    if !started {
+                        if let Some(input) = ffmpeg_fallback_input {
+                            run_ffmpeg_fallback_decoder(engine, gen, input, secs, ready);
+                        } else {
+                            signal_ready(Err("无法定位音频播放位置".into()));
+                        }
+                    } else {
+                        decoder_failed(&engine, gen, "无法定位音频播放位置".into());
+                    }
+                    return;
+                }
             }
         }
 
@@ -1754,11 +1865,22 @@ fn run_decoder_thread(
             return;
         }
 
+        if engine.core.seek_target_ms.load(Ordering::SeqCst) != u64::MAX {
+            continue;
+        }
         let packet = match format.next_packet() {
             Ok(p) => p,
             Err(SymphoniaError::IoError(ref e))
                 if e.kind() == std::io::ErrorKind::UnexpectedEof =>
             {
+                if !started {
+                    if let Some(input) = ffmpeg_fallback_input {
+                        run_ffmpeg_fallback_decoder(engine, gen, input, start_secs, ready);
+                    } else {
+                        signal_ready(Err("未读取到音频数据".into()));
+                    }
+                    return;
+                }
                 wait_for_drain(&engine, gen);
                 if engine.core.generation.load(Ordering::SeqCst) != gen {
                     return;
@@ -1768,57 +1890,50 @@ fn run_decoder_thread(
                 }
                 if engine.core.looping.load(Ordering::Relaxed) {
                     engine.record_completion();
-                    let _ = format.seek(
-                        SeekMode::Coarse,
-                        SeekTo::Time {
-                            time: Time::new(0, 0.0),
-                            track_id: Some(track_id),
-                        },
-                    );
-                    decoder.reset();
-                    engine.core.position_ms.store(0, Ordering::SeqCst);
-                    engine.core.pcm.lock().eof = false;
+                    initial_seek = Some(0.0);
+                    let timeline = {
+                        let mut pcm = engine.core.pcm.lock();
+                        if engine.core.generation.load(Ordering::SeqCst) != gen {
+                            return;
+                        }
+                        if engine.core.seek_target_ms.load(Ordering::SeqCst) != u64::MAX {
+                            continue;
+                        }
+                        pcm.clear();
+                        engine.core.position_ms.store(0, Ordering::SeqCst);
+                        engine.core.timeline.fetch_add(1, Ordering::SeqCst) + 1
+                    };
+                    engine.emit_state();
                     if let Some(app) = engine.app_handle.read().as_ref() {
-                        let _ = app.emit("audio://ended", serde_json::json!({ "looped": true }));
+                        let _ = app.emit(
+                            "audio://ended",
+                            serde_json::json!({ "looped": true, "timeline":timeline }),
+                        );
                     }
                     continue;
                 }
 
-                engine.core.is_playing.store(false, Ordering::SeqCst);
-                engine.emit_state();
-                engine.on_track_ended();
+                engine.on_track_ended(gen);
                 return;
             }
             Err(SymphoniaError::ResetRequired) => {
                 decoder.reset();
                 continue;
             }
-            Err(_) => {
-                // Recoverable packet error or truncated stream -> finish track cleanly
-                engine.core.is_playing.store(false, Ordering::SeqCst);
-                engine.emit_state();
-                engine.on_track_ended();
+            Err(err) => {
+                if started {
+                    decoder_failed(&engine, gen, format!("音频流读取中断: {err}"));
+                } else if let Some(input) = ffmpeg_fallback_input {
+                    run_ffmpeg_fallback_decoder(engine, gen, input, start_secs, ready);
+                } else {
+                    signal_ready(Err(err.to_string()));
+                }
                 return;
             }
         };
 
         if packet.track_id() != track_id {
             continue;
-        }
-
-        if let Some(tb) = time_base {
-            let ts = tb.calc_time(packet.ts());
-            let pkt_ms = ((ts.seconds as f64 + ts.frac) * 1000.0) as u64;
-            // Gently correct drift when ring buffer is nearly empty
-            let buffered_ms = {
-                let pcm = engine.core.pcm.lock();
-                (pcm.samples.len() as f64 / 2.0 / pcm.src_sample_rate.max(1) as f64 * 1000.0) as u64
-            };
-            let exact_ms = pkt_ms.saturating_sub(buffered_ms);
-            let cur_ms = engine.core.position_ms.load(Ordering::Relaxed);
-            if cur_ms.abs_diff(exact_ms) > 400 {
-                engine.core.position_ms.store(exact_ms, Ordering::Relaxed);
-            }
         }
 
         let decoded = match decoder.decode(&packet) {
@@ -1835,13 +1950,41 @@ fn run_decoder_thread(
         }
         let sbuf = sample_buf.as_mut().unwrap();
         sbuf.copy_interleaved_ref(decoded);
-        let slice = sbuf.samples();
+        // Accurate seeks land at a packet boundary. Only the output callback
+        // advances the clock, so trim pre-roll before enqueueing any samples.
+        let skip = discard_until
+            .map(|target: u64| {
+                let ticks = target.saturating_sub(packet.ts());
+                time_base
+                    .map(|tb| {
+                        let t = tb.calc_time(ticks);
+                        ((t.seconds as f64 + t.frac) * spec.rate as f64).round() as usize
+                    })
+                    .unwrap_or(ticks as usize)
+            })
+            .unwrap_or(0);
+        let Some(slice) = sbuf
+            .samples()
+            .get(skip.saturating_mul(ch)..)
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        discard_until = None;
 
         let mut pcm = engine.core.pcm.lock();
         if engine.core.generation.load(Ordering::SeqCst) != gen {
             return;
         }
+        if engine.core.seek_target_ms.load(Ordering::SeqCst) != u64::MAX {
+            continue;
+        }
         pcm.src_sample_rate = spec.rate;
+        if !started {
+            started = true;
+            pcm.decoder_active = true;
+            signal_ready(Ok(duration_secs));
+        }
         if ch == 1 {
             for &s in slice {
                 pcm.samples.push_back(s);
@@ -1877,6 +2020,16 @@ fn run_ffmpeg_fallback_decoder(
             }
             if input.starts_with("https://") || input.starts_with("http://") {
                 cmd.args(["-rw_timeout", "12000000"]);
+                if input.starts_with("http://127.0.0.1:") {
+                    cmd.args([
+                        "-reconnect",
+                        "1",
+                        "-reconnect_streamed",
+                        "1",
+                        "-reconnect_delay_max",
+                        "3",
+                    ]);
+                }
             }
             if is_bili_media(&input) {
                 cmd.args(["-referer", BILI_REFERER, "-user_agent", USER_AGENT_STR]);
@@ -1954,7 +2107,9 @@ fn run_ffmpeg_fallback_decoder(
                         let used = tail + n;
                         let end = used - used % 8;
                         let mut pcm = engine.core.pcm.lock();
-                        if engine.core.generation.load(Ordering::SeqCst) != gen {
+                        if engine.core.generation.load(Ordering::SeqCst) != gen
+                            || engine.core.seek_target_ms.load(Ordering::SeqCst) != u64::MAX
+                        {
                             break;
                         }
                         pcm.src_sample_rate = 48_000;
@@ -1970,6 +2125,7 @@ fn run_ffmpeg_fallback_decoder(
                         raw.copy_within(end..used, 0);
                         if !started && end > 0 {
                             started = true;
+                            pcm.decoder_active = true;
                             *ready.0.lock() = Some(Ok(0.0));
                             ready.1.notify_all();
                         }
@@ -1991,7 +2147,13 @@ fn run_ffmpeg_fallback_decoder(
             if engine.core.generation.load(Ordering::SeqCst) != gen {
                 return Ok(());
             }
-            let seek = engine.core.seek_target_ms.swap(u64::MAX, Ordering::SeqCst);
+            let seek = {
+                let _pcm = engine.core.pcm.lock();
+                if engine.core.generation.load(Ordering::SeqCst) != gen {
+                    return Ok(());
+                }
+                engine.core.seek_target_ms.swap(u64::MAX, Ordering::SeqCst)
+            };
             if seek != u64::MAX {
                 position = seek as f64 / 1000.0;
                 continue;
@@ -2000,36 +2162,40 @@ fn run_ffmpeg_fallback_decoder(
                 return Err("FFmpeg 无法解码音频".into());
             }
             if !engine.core.looping.load(Ordering::Relaxed) {
-                engine.core.is_playing.store(false, Ordering::SeqCst);
-                engine.emit_state();
-                engine.on_track_ended();
+                engine.on_track_ended(gen);
                 return Ok(());
             }
             engine.record_completion();
             position = 0.0;
-            engine.core.pcm.lock().clear();
+            let mut pcm = engine.core.pcm.lock();
+            if engine.core.generation.load(Ordering::SeqCst) != gen {
+                return Ok(());
+            }
+            if engine.core.seek_target_ms.load(Ordering::SeqCst) != u64::MAX {
+                continue;
+            }
+            pcm.clear();
             engine.core.position_ms.store(0, Ordering::SeqCst);
+            engine.core.timeline.fetch_add(1, Ordering::SeqCst);
+            drop(pcm);
+            engine.emit_state();
         }
     };
     if let Err(message) = decode() {
         if !started {
             *ready.0.lock() = Some(Err(message));
             ready.1.notify_all();
-        } else if engine.core.generation.load(Ordering::SeqCst) == gen {
-            engine.core.is_playing.store(false, Ordering::SeqCst);
-            engine.emit_state();
-            if let Some(app) = engine.app_handle.read().as_ref() {
-                let _ = app.emit(
-                    "audio://error",
-                    serde_json::json!({ "code": 3, "message": message }),
-                );
-            }
+        } else {
+            decoder_failed(&engine, gen, message);
         }
     }
 }
 
 fn wait_for_drain(engine: &AudioEngineHandle, generation: u64) {
     let mut pcm = engine.core.pcm.lock();
+    if engine.core.generation.load(Ordering::SeqCst) != generation {
+        return;
+    }
     pcm.eof = true;
     while pcm.samples.len() >= 4
         && engine.core.generation.load(Ordering::SeqCst) == generation

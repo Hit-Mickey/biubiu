@@ -180,18 +180,12 @@ pub fn run() {
             commands::download_cancel_task,
             commands::download_retry_task,
             commands::download_clear_list,
-            #[cfg(desktop)]
             commands::local_music_scan,
-            #[cfg(target_os = "android")]
-            android::local_music_scan,
             #[cfg(desktop)]
             commands::local_music_resolve,
             #[cfg(target_os = "android")]
             android::local_music_resolve,
-            #[cfg(desktop)]
             commands::local_music_delete_file,
-            #[cfg(target_os = "android")]
-            android::local_music_delete_file,
             commands::webdav_get_library,
             commands::webdav_test_list,
             commands::webdav_save_list,

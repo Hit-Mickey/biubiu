@@ -40,6 +40,10 @@ fn webdav_url_and_crypto_and_cache() {
         .write_cached_bytes("deadbeef01", b"audio-bytes")
         .expect("save cached audio");
     assert!(saved.is_file());
+    assert!(cache.complete_audio("deadbeef01", Some(11)).is_some());
+    assert!(cache.complete_audio("deadbeef01", Some(12)).is_none());
+    cache.write_cached_bytes("deadbeef02", &[]).unwrap();
+    assert!(cache.complete_audio("deadbeef02", None).is_none());
     assert_eq!(
         cache.get_cached_file("deadbeef01").as_deref(),
         Some(saved.as_path())
@@ -47,6 +51,129 @@ fn webdav_url_and_crypto_and_cache() {
     cache.clear().expect("clear cache");
     assert!(cache.get_cached_file("deadbeef01").is_none());
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn local_music_persists_per_root_including_empty_directories_and_removes_deleted_tracks() {
+    use biubiu_lib::local_music::scan_local_music;
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().to_string_lossy().into_owned();
+    std::fs::write(root.path().join("1.mp3"), []).unwrap();
+    std::fs::write(root.path().join("2.mp3"), []).unwrap();
+    let tracks = scan_local_music(vec![dir.clone()]).unwrap();
+    assert_eq!(tracks.len(), 2);
+    assert!(scan_local_music(vec![format!("{dir}/missing")]).is_err());
+    {
+        let db = StorageManager::new(root.path().into()).unwrap();
+        db.save_local_tracks(&dir, &tracks).unwrap();
+        db.save_local_tracks("empty", &[]).unwrap();
+    }
+    let db = StorageManager::new(root.path().into()).unwrap();
+    assert_eq!(db.local_tracks(&dir).unwrap().unwrap().len(), 2);
+    assert!(db.local_tracks("empty").unwrap().unwrap().is_empty());
+    db.remove_local_track(&tracks[0].path).unwrap();
+    let remaining = db.local_tracks(&dir).unwrap().unwrap();
+    assert_eq!(remaining.len(), 1);
+    assert_eq!(remaining[0].filename, tracks[1].filename);
+    db.store_set(
+        "app-settings",
+        serde_json::json!({"appSettings":{"localMusicDirs":["empty"]}}),
+    )
+    .unwrap();
+    assert!(db.local_tracks(&dir).unwrap().is_none());
+    assert!(db.local_tracks("empty").unwrap().is_some());
+}
+
+#[test]
+fn embedded_id3_lyrics_include_user_text_and_synchronized_frames() {
+    let dir = tempfile::tempdir().unwrap();
+    let audio = dir.path().join("lyrics #1.mp3");
+    let url = url::Url::from_file_path(&audio).unwrap();
+    let roots = [dir.path().to_string_lossy().into_owned()];
+    for (frame, content, expected) in [
+        ("USLT", "\u{3}eng\0[00:01]测试", "[00:01]测试"),
+        ("TXXX", "\u{3}UNSYNCEDLYRICS\0[00:03]测试", "[00:03]测试"),
+        (
+            "SYLT",
+            "\u{3}eng\u{2}\u{1}\0测试\0\0\0\u{4}\0",
+            "[00:01.024]测试",
+        ),
+    ] {
+        let mut bytes = b"ID3\x04\0\0\0\0\0".to_vec();
+        bytes.push((content.len() + 10) as u8);
+        bytes.extend_from_slice(frame.as_bytes());
+        bytes.extend_from_slice(&[0, 0, 0, content.len() as u8, 0, 0]);
+        bytes.extend_from_slice(content.as_bytes());
+        for _ in 0..5 {
+            bytes.extend_from_slice(&[0xff, 0xfb, 0x90, 0x00]);
+            bytes.extend_from_slice(&[0; 413]);
+        }
+        std::fs::write(&audio, bytes).unwrap();
+        assert_eq!(
+            read_local_lyrics(url.as_str(), &roots).as_deref(),
+            Some(expected),
+            "{frame}"
+        );
+    }
+}
+
+#[test]
+fn embedded_flac_lyrics_accept_common_vorbis_keys_and_prefer_timed_text() {
+    let dir = tempfile::tempdir().unwrap();
+    let audio = dir.path().join("test.flac");
+    let url = url::Url::from_file_path(&audio).unwrap();
+    let roots = [dir.path().to_string_lossy().into_owned()];
+    for key in ["LYRICS", "UNSYNCEDLYRICS", "SYNCEDLYRICS"] {
+        let mut comments = Vec::new();
+        comments.extend_from_slice(&0u32.to_le_bytes()); // vendor length
+        comments.extend_from_slice(&2u32.to_le_bytes());
+        for tag in ["LYRICS=plain".to_string(), format!("{key}=[00:02]测试")] {
+            comments.extend_from_slice(&(tag.len() as u32).to_le_bytes());
+            comments.extend_from_slice(tag.as_bytes());
+        }
+        let mut bytes = b"fLaC\x00\x00\x00\x22".to_vec();
+        bytes.extend_from_slice(&[0; 34]); // STREAMINFO
+        bytes.extend_from_slice(&[0x84, 0, 0, comments.len() as u8]);
+        bytes.extend_from_slice(&comments);
+        std::fs::write(&audio, bytes).unwrap();
+        assert_eq!(
+            read_local_lyrics(url.as_str(), &roots).as_deref(),
+            Some("[00:02]测试"),
+            "{key}"
+        );
+    }
+}
+
+#[test]
+fn http_audio_retries_temporary_failure_and_resumes_an_interrupted_body_at_the_correct_byte() {
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::net::TcpListener;
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/stream", listener.local_addr().unwrap());
+    let server = std::thread::spawn(move || {
+        for (start, response) in [
+            (0, "503 Service Unavailable\r\nContent-Length: 0\r\n\r\n"),
+            (0, "206 Partial Content\r\nContent-Range: bytes 0-9/10\r\nContent-Length: 10\r\n\r\n0123"),
+            (4, "206 Partial Content\r\nContent-Range: bytes 4-9/10\r\nContent-Length: 6\r\n\r\n456789"),
+        ] {
+            let (mut client, _) = listener.accept().unwrap();
+            let headers = BufReader::new(&client).lines().map(Result::unwrap)
+                .take_while(|s| !s.is_empty()).collect::<Vec<_>>();
+            assert!(headers.iter().any(|s| s.eq_ignore_ascii_case(&format!("range: bytes={start}-"))));
+            write!(client,"HTTP/1.1 {response}").unwrap();
+        }
+    });
+    let client = reqwest::blocking::Client::builder()
+        .no_proxy()
+        .timeout(std::time::Duration::from_secs(2))
+        .build()
+        .unwrap();
+    let mut stream =
+        biubiu_lib::http_audio::HttpAudio::open(client, url, Default::default()).unwrap();
+    let mut body = Vec::new();
+    stream.read_to_end(&mut body).unwrap();
+    assert_eq!(&body, b"0123456789");
+    server.join().unwrap();
 }
 
 #[test]
@@ -419,6 +546,78 @@ async fn webdav_redirect_stable_track_id_and_backup_roundtrip() {
     let name = lib.upload_backup("test", data).await.unwrap();
     assert_eq!(lib.download_backup("test", &name).await.unwrap(), data);
     assert!(lib.download_backup("test", "../other.json").await.is_err());
+    server.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn webdav_reopens_saved_track_over_a_new_media_server_after_cache_clear() {
+    use axum::{extract::Request, http::StatusCode, response::IntoResponse, routing::get, Router};
+    use biubiu_lib::{
+        bili_http::BiliHttpClient,
+        media_server::start_media_server,
+        state::ProxySettings,
+        webdav::library::{track_version, WebDavManager},
+    };
+    use std::io::{Read, Seek, SeekFrom};
+    let router = Router::new().route(
+        "/music/test.mp3",
+        get(|request: Request| async move {
+            if request.headers().contains_key("range") {
+                StatusCode::RANGE_NOT_SATISFIABLE.into_response()
+            } else {
+                b"0123456789".to_vec().into_response()
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/music/", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let root = tempfile::tempdir().unwrap();
+    let library = || {
+        let db = Arc::new(StorageManager::new(root.path().into()).unwrap());
+        let http =
+            Arc::new(BiliHttpClient::new(root.path().into(), ProxySettings::default()).unwrap());
+        Arc::new(WebDavManager::new(db, http))
+    };
+    let db = StorageManager::new(root.path().into()).unwrap();
+    db.write_json("webdav", &serde_json::json!({
+        "preferences":{"cacheAudio":true},
+        "lists":[{"id":"list","name":"List","url":url,"username":"","directory":"","includeSubdirectories":false,
+        "lazyMetadata":true,"removeRemoteFiles":false,"tracks":[{"id":"id","title":"Test","filename":"test.mp3","path":"/music/test.mp3","folder":"","size":10,"format":"mp3"}]}]
+    })).unwrap();
+    let old = library();
+    let (_, track, caching) = old.open_track("list", "id").unwrap();
+    assert!(caching);
+    let version = track_version(&track);
+    WebDavCache::new(root.path())
+        .write_cached_bytes(&version, b"0123456789")
+        .unwrap();
+    assert!(old.cached_audio_path(&version, track.size).is_some());
+    drop(old);
+    WebDavCache::new(root.path()).clear().unwrap();
+    let new = library();
+    assert!(new.cached_audio_path(&version, track.size).is_none());
+    let port = start_media_server("fresh".to_string(), new).await.unwrap();
+    tokio::task::spawn_blocking(move || {
+        let client = reqwest::blocking::Client::builder()
+            .no_proxy()
+            .build()
+            .unwrap();
+        let url = format!("http://127.0.0.1:{port}/webdav/audio/list/id?token=fresh");
+        let mut stream = biubiu_lib::http_audio::HttpAudio::open_sized(
+            client,
+            url,
+            Default::default(),
+            Some(10),
+        )
+        .unwrap();
+        stream.seek(SeekFrom::Start(4)).unwrap();
+        let mut body = Vec::new();
+        stream.read_to_end(&mut body).unwrap();
+        assert_eq!(body, b"456789");
+    })
+    .await
+    .unwrap();
     server.abort();
 }
 

@@ -3,6 +3,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { addToast, Button, Select, SelectItem } from "@heroui/react";
 import { RiDeleteBinLine, RiFolderAddLine, RiPlayFill, RiPlayListAddLine, RiRefreshLine } from "@remixicon/react";
 import { useVirtualizer } from "@tanstack/react-virtual";
+import { useLocalStorageState } from "ahooks";
 
 import { localMediaUrl } from "@/common/utils/local-media-url";
 import Empty from "@/components/empty";
@@ -10,6 +11,8 @@ import IconButton from "@/components/icon-button";
 import LocatePlayingButton from "@/components/locate-playing-button";
 import ScrollContainer, { type ScrollRefObject } from "@/components/scroll-container";
 import SearchButton from "@/components/search-button";
+import TrackSort from "@/components/track-sort";
+import { defaultSort, sortTracks, type SortOrder } from "@/components/track-sort/order";
 import { useModalStore } from "@/store/modal";
 import { usePlayList } from "@/store/play-list";
 import { useSettings } from "@/store/settings";
@@ -17,6 +20,18 @@ import { useSettings } from "@/store/settings";
 import LocalMusicItemRow from "./item";
 
 const rowHeight = 42;
+
+function playItemFromFile(song: LocalMusicItem) {
+  return {
+    id: song.id,
+    source: "local" as const,
+    type: "audio" as const,
+    title: song.title,
+    ownerName: song.artist || undefined,
+    duration: song.duration,
+    audioUrl: localMediaUrl(song.path),
+  };
+}
 
 const LocalMusicPage = () => {
   const localDirs = useSettings(s => s.localMusicDirs);
@@ -29,23 +44,57 @@ const LocalMusicPage = () => {
   const listContainerRef = useRef<HTMLDivElement | null>(null);
   const playItem = usePlayList(s => s.getPlayItem());
 
+  const [scanning, setScanning] = useState(false);
+  const [refresh, setRefresh] = useState(0);
+  const handledRefresh = useRef(0);
+  const [orders, setOrders] = useLocalStorageState<Record<string, SortOrder>>("local-music-sort", { defaultValue: {} });
+  const order = orders?.[selectedDir] ?? defaultSort;
+
   useEffect(() => {
-    const init = async () => {
-      if (localDirs?.length) {
-        const data = await window.electron.scanLocalMusic(localDirs);
-        setList(data);
-      } else {
-        setList([]);
-      }
+    let active = true;
+    const force = refresh !== handledRefresh.current;
+    handledRefresh.current = refresh;
+    if (!localDirs?.length) {
+      setList([]);
+      setScanning(false);
+      return;
+    }
+    setScanning(true);
+    window.electron
+      .scanLocalMusic(localDirs, force)
+      .then(({ items, unavailable }) => {
+        if (!active) return;
+        setList(items);
+        if (unavailable.length)
+          addToast({
+            title: "部分目录无法读取，已保留上次扫描结果",
+            description: unavailable.join("、"),
+            color: "warning",
+          });
+      })
+      .catch(() => {
+        if (active) addToast({ title: "读取本地音乐失败，请检查目录权限", color: "danger" });
+      })
+      .finally(() => {
+        if (active) setScanning(false);
+      });
+    return () => {
+      active = false;
     };
-    init();
-  }, [localDirs]);
+  }, [localDirs, refresh]);
 
   const filtered = useMemo(() => {
-    return list
-      .filter(item => (selectedDir === "all" ? true : item.dir === selectedDir))
-      .filter(item => (keyword ? item.title.toLowerCase().includes(keyword.toLowerCase()) : true));
-  }, [list, selectedDir, keyword]);
+    const query = keyword.trim().toLowerCase();
+    return sortTracks(
+      list.filter(
+        item =>
+          (selectedDir === "all" || item.dir === selectedDir) &&
+          (!query ||
+            [item.title, item.filename, item.artist, item.album].some(text => text?.toLowerCase().includes(query))),
+      ),
+      order,
+    );
+  }, [list, selectedDir, keyword, order]);
 
   const getDirName = (p: string) => {
     const trimmed = p.replace(/[\\/]+$/, "");
@@ -66,27 +115,13 @@ const LocalMusicPage = () => {
   }, [filtered, playItem]);
 
   const playAll = async () => {
-    await usePlayList.getState().playList(
-      list.map(i => ({
-        type: "audio" as const,
-        source: "local" as const,
-        id: i.id,
-        title: i.title,
-        audioUrl: localMediaUrl(i.path),
-      })),
-    );
+    if (filtered.length) await usePlayList.getState().playList(filtered.map(playItemFromFile));
   };
 
   const addAllToPlaylist = () => {
     if (!filtered.length) return;
-    const items = filtered.map(i => ({
-      type: "audio" as const,
-      source: "local" as const,
-      id: i.id,
-      title: i.title,
-      audioUrl: localMediaUrl(i.path),
-    }));
-    usePlayList.getState().addList?.(items);
+    const items = filtered.map(playItemFromFile);
+    usePlayList.getState().addList(items);
     addToast({
       title: `${items.length}首歌曲已添加到播放列表`,
       color: "success",
@@ -117,49 +152,20 @@ const LocalMusicPage = () => {
     });
   };
 
-  const rescan = async () => {
-    if (!localDirs?.length) {
-      setList([]);
-      return;
-    }
-    const data = await window.electron.scanLocalMusic(localDirs);
-    setList(data);
-  };
-
   const openFile = async (filePath: string) => {
     await window.electron.showFileInFolder(filePath);
   };
 
   const playFile = async (song: LocalMusicItem) => {
-    usePlayList.getState().play({
-      id: song.id,
-      source: "local" as const,
-      type: "audio" as const,
-      title: song.title,
-      audioUrl: localMediaUrl(song.path),
-    });
+    await usePlayList.getState().play(playItemFromFile(song));
   };
 
   const addToNext = (song: LocalMusicItem) => {
-    usePlayList.getState().addToNext({
-      id: song.id,
-      source: "local" as const,
-      type: "audio" as const,
-      title: song.title,
-      audioUrl: localMediaUrl(song.path),
-    });
+    usePlayList.getState().addToNext(playItemFromFile(song));
   };
 
   const addToPlayList = (song: LocalMusicItem) => {
-    usePlayList.getState().addList([
-      {
-        id: song.id,
-        source: "local" as const,
-        type: "audio" as const,
-        title: song.title,
-        audioUrl: localMediaUrl(song.path),
-      },
-    ]);
+    usePlayList.getState().addList([playItemFromFile(song)]);
 
     addToast({
       title: "已添加到播放列表",
@@ -196,7 +202,7 @@ const LocalMusicPage = () => {
       </div>
       <div className="library-actions mb-3 flex items-center justify-between gap-2">
         <div className="flex items-center gap-2">
-          {Boolean(list.length) && (
+          {Boolean(filtered.length) && (
             <Button
               color="primary"
               className="dark:text-black"
@@ -227,14 +233,16 @@ const LocalMusicPage = () => {
             />
           )}
         </div>
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center justify-end gap-2">
           <SearchButton
             onSearch={val => {
               setKeyword(val);
             }}
           />
+          <TrackSort listSort={order} setSort={next => setOrders(prev => ({ ...prev, [selectedDir]: next }))} />
           <Select
-            className="w-[200px]"
+            aria-label="本地音乐目录"
+            className="w-[200px] max-w-full"
             disallowEmptySelection
             listboxProps={{
               color: "primary",
@@ -252,7 +260,15 @@ const LocalMusicPage = () => {
           >
             {item => <SelectItem key={item.key}>{item.label as string}</SelectItem>}
           </Select>
-          <IconButton variant="flat" size="md" color="default" tooltip="刷新" onPress={rescan}>
+          <IconButton
+            variant="flat"
+            size="md"
+            color="default"
+            tooltip="刷新"
+            isLoading={scanning}
+            isDisabled={scanning || !localDirs?.length}
+            onPress={() => setRefresh(n => n + 1)}
+          >
             <RiRefreshLine size={18} />
           </IconButton>
           <IconButton
@@ -260,7 +276,7 @@ const LocalMusicPage = () => {
             size="md"
             variant="flat"
             color="default"
-            isDisabled={selectedDir === "all"}
+            isDisabled={scanning || selectedDir === "all"}
             onPress={removeSelectedDirectory}
           >
             <RiDeleteBinLine size={18} />

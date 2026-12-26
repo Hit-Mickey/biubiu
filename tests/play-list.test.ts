@@ -477,6 +477,50 @@ describe("play-list store", () => {
     }
   });
 
+  test.each(["http://127.0.0.1:3333/webdav/audio/list/song?token=old", undefined])(
+    "resumes from the WebDAV IDs after clearing cached audio and restarting (saved URL %s)",
+    async audioUrl => {
+      localStorage.setItem(
+        "play-list-store",
+        JSON.stringify({
+          version: 0,
+          state: {
+            list: [
+              {
+                id: "song",
+                title: "Remote",
+                type: "audio",
+                source: "webdav",
+                webDavListId: "list",
+                duration: 120,
+                audioUrl,
+              },
+            ],
+            playId: "song",
+          },
+        }),
+      );
+      localStorage.setItem("play-current-time", "32");
+      vi.resetModules();
+      const { usePlayList: restored } = await import("@/store/play-list");
+      const player = restored.getState();
+      try {
+        await player.init();
+        await player.togglePlay();
+        expect(player.getAudio().src).toBe("biu-webdav://audio/list/song");
+        expect(player.getAudio().currentTime).toBe(32);
+        expect(restored.getState().isPlaying).toBe(true);
+        player.seek(0);
+        const { usePlayProgress } = await import("@/store/play-progress");
+        usePlayProgress.getState().saveCurrentTime();
+        expect(localStorage.getItem("play-current-time")).toBe("0");
+      } finally {
+        player.clear();
+        localStorage.removeItem("play-current-time");
+      }
+    },
+  );
+
   test("restores a saved queue and seek position before loading the media", async () => {
     const audioUrl = "file:///music/track.wav";
     localStorage.setItem(

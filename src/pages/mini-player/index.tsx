@@ -1,4 +1,4 @@
-import { memo, useCallback, useEffect, useMemo, useRef } from "react";
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 import { Button, Slider } from "@heroui/react";
 import {
@@ -83,6 +83,7 @@ const MiniPlayer = () => {
     })),
   );
   const currentTime = usePlayProgress(s => s.currentTime);
+  const [preview, setPreview] = useState<number>();
   const setCurrentTime = usePlayProgress(s => s.setCurrentTime);
   const updatePlayState = usePlayState(state => state.update);
   const bcRef = useRef<BroadcastChannel>(null);
@@ -122,8 +123,10 @@ const MiniPlayer = () => {
       let active = true;
       const unlisteners: UnlistenFn[] = [];
 
+      let timeline = 0;
       const applySnapshot = (snap: NativeAudioStateSnapshot | null | undefined) => {
-        if (!active || !snap) return;
+        if (!active || !snap || snap.timeline < timeline) return;
+        timeline = snap.timeline;
         updatePlayState({
           isSingle: Boolean(snap.isSingle),
           isPlaying: snap.isPlaying,
@@ -147,8 +150,8 @@ const MiniPlayer = () => {
         else fn();
       });
 
-      void listen<{ currentTime: number; duration: number }>("audio://progress", event => {
-        if (!active) return;
+      void listen<{ currentTime: number; duration: number; timeline: number }>("audio://progress", event => {
+        if (!active || event.payload.timeline !== timeline) return;
         const { currentTime, duration } = event.payload;
         if (typeof currentTime === "number") setCurrentTime(currentTime);
         if (typeof duration === "number" && duration > 0) {
@@ -223,8 +226,10 @@ const MiniPlayer = () => {
               aria-label="播放进度"
               minValue={0}
               maxValue={duration}
-              value={currentTime}
-              onChange={v => {
+              value={preview ?? currentTime}
+              onChange={v => setPreview(v as number)}
+              onChangeEnd={v => {
+                setPreview(undefined);
                 handleSeek(v as number);
               }}
               isDisabled={!title}

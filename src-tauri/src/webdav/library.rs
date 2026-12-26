@@ -274,9 +274,15 @@ impl WebDavManager {
         if let Some(p) = self.session_passwords.read().get(&key) {
             return p.clone();
         }
-        if let Some(enc) = self.data.read().passwords.get(&key) {
-            if let Ok(plain) = decrypt_secret(enc) {
-                return plain;
+        let encrypted = self.data.read().passwords.get(&key).cloned();
+        if let Some(enc) = encrypted {
+            if let Ok(plain) = decrypt_secret(&enc) {
+                return self
+                    .session_passwords
+                    .write()
+                    .entry(key)
+                    .or_insert(plain)
+                    .clone();
             }
         }
         String::new()
@@ -902,22 +908,33 @@ impl WebDavManager {
         list_id: &str,
         track_id: &str,
     ) -> Result<(WebDavClient, StoredTrack, bool), String> {
-        let list = self.get_list_clone(list_id)?;
-        let hidden: HashSet<&str> = list.hidden_ids.iter().map(|s| s.as_str()).collect();
-        let track = list
-            .tracks
-            .iter()
-            .find(|t| t.id == track_id && !hidden.contains(t.id.as_str()))
-            .cloned()
-            .ok_or_else(|| "未找到 WebDAV 歌曲".to_string())?;
-        let password = self.resolve_password(&list.url, &list.username);
-        let client = self.build_client(&list.url, &list.username, &password)?;
-        let cache_audio = self.data.read().preferences.cache_audio;
+        let (url, username, track, cache_audio) = {
+            let data = self.data.read();
+            let list = data
+                .lists
+                .iter()
+                .find(|l| l.id == list_id)
+                .ok_or("未找到对应的 WebDAV 列表")?;
+            let track = list
+                .tracks
+                .iter()
+                .find(|t| t.id == track_id)
+                .filter(|_| !list.hidden_ids.iter().any(|id| id == track_id))
+                .ok_or("未找到 WebDAV 歌曲")?;
+            (
+                list.url.clone(),
+                list.username.clone(),
+                track.clone(),
+                data.preferences.cache_audio,
+            )
+        };
+        let password = self.resolve_password(&url, &username);
+        let client = self.build_client(&url, &username, &password)?;
         Ok((client, track, cache_audio))
     }
 
-    pub fn cached_audio_path(&self, version: &str) -> Option<PathBuf> {
-        self.cache.get_cached_file(version)
+    pub fn cached_audio_path(&self, version: &str, size: Option<u64>) -> Option<PathBuf> {
+        self.cache.complete_audio(version, size)
     }
 
     pub fn cache_audio(
@@ -929,7 +946,8 @@ impl WebDavManager {
         let cancel = tokio_util::sync::CancellationToken::new();
         {
             let mut jobs = self.cache_jobs.lock();
-            if jobs.contains_key(&version) || self.cached_audio_path(&version).is_some() {
+            if jobs.contains_key(&version) || self.cached_audio_path(&version, track.size).is_some()
+            {
                 return;
             }
             jobs.insert(version.clone(), cancel.clone());
@@ -942,7 +960,7 @@ impl WebDavManager {
                 _ = async {
                     let response = client.request(&track.path, Method::GET, None, None, true).await?;
                     if response.status() == reqwest::StatusCode::OK {
-                        manager.cache.write_response(&version, response).await?;
+                        manager.cache.write_response(&version, response, track.size).await?;
                     }
                     Ok::<(), String>(())
                 } => {}

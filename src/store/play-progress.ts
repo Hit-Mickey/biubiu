@@ -12,7 +12,8 @@ export const usePlayProgress = create<ProgressState>((set, get) => ({
   initCurrentTime: () => {
     const localStorageTime = localStorage.getItem("play-current-time");
     if (localStorageTime) {
-      const time = Number(localStorageTime);
+      const parsed = Number(localStorageTime);
+      const time = Number.isFinite(parsed) && parsed > 0 ? parsed : 0;
       set({ currentTime: time });
       return time;
     }
@@ -20,9 +21,7 @@ export const usePlayProgress = create<ProgressState>((set, get) => ({
     return 0;
   },
   saveCurrentTime: () => {
-    if (get().currentTime) {
-      localStorage.setItem("play-current-time", get().currentTime.toString());
-    }
+    localStorage.setItem("play-current-time", get().currentTime.toString());
   },
   setCurrentTime: (time: number) => set({ currentTime: time }),
 }));

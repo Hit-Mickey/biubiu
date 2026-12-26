@@ -36,6 +36,7 @@ const useSystemSettingsForm = () => {
     showSearchHistory,
     proxySettings,
     reportPlayHistory,
+    mixWithOtherApps,
   } = useSettings(
     useShallow(s => ({
       fontFamily: s.fontFamily,
@@ -55,6 +56,7 @@ const useSystemSettingsForm = () => {
       showSearchHistory: s.showSearchHistory,
       proxySettings: s.proxySettings,
       reportPlayHistory: s.reportPlayHistory,
+      mixWithOtherApps: s.mixWithOtherApps,
     })),
   );
   const updateSettings = useSettings(s => s.update);
@@ -90,6 +92,7 @@ const useSystemSettingsForm = () => {
         password: "",
       },
       reportPlayHistory,
+      mixWithOtherApps,
     },
   });
 

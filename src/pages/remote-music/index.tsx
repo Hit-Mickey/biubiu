@@ -3,8 +3,6 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { addToast, Button, Input, Select, SelectItem, Spinner } from "@heroui/react";
 import {
   RiAddLine,
-  RiArrowDownLine,
-  RiArrowUpLine,
   RiDeleteBinLine,
   RiEditLine,
   RiPlayFill,
@@ -22,6 +20,8 @@ import Empty from "@/components/empty";
 import IconButton from "@/components/icon-button";
 import LocatePlayingButton from "@/components/locate-playing-button";
 import { type ScrollRefObject } from "@/components/scroll-container";
+import TrackSort from "@/components/track-sort";
+import { defaultSort, sortTracks, type SortOrder } from "@/components/track-sort/order";
 import { VirtualList } from "@/components/virtual-list";
 import { useModalStore } from "@/store/modal";
 import { usePlayList } from "@/store/play-list";
@@ -31,37 +31,7 @@ import WebDavPreferencesModal from "./preferences";
 import { RemoteTrackRow, RemoteTracksHeader } from "./tracks";
 import { webDavErrorMessage, webDavPlayItem } from "./utils";
 
-const sortFields = [
-  { key: "default", name: "默认顺序" },
-  { key: "filename", name: "文件名" },
-  { key: "title", name: "标题" },
-  { key: "artist", name: "歌手" },
-  { key: "album", name: "专辑" },
-  { key: "createdAt", name: "文件创建时间" },
-  { key: "modifiedAt", name: "文件更新时间" },
-  { key: "size", name: "文件大小" },
-  { key: "duration", name: "时长" },
-] as const;
-
-type SortKey = (typeof sortFields)[number]["key"];
-interface SortOrder {
-  key: SortKey;
-  descending: boolean;
-}
-const defaultSort: SortOrder = { key: "default", descending: false };
 const RowHeight = 44;
-const collator = new Intl.Collator("zh-CN", { numeric: true, sensitivity: "base" });
-
-function sortTracks(tracks: WebDavTrack[], { key, descending }: SortOrder) {
-  if (key === "default") return tracks;
-  return tracks.toSorted((first, second) => {
-    const a = first[key];
-    const b = second[key];
-    if (a == null || b == null) return Number(a == null) - Number(b == null);
-    const order = typeof a === "number" && typeof b === "number" ? a - b : collator.compare(String(a), String(b));
-    return descending ? -order : order;
-  });
-}
 
 function notifyError(error: unknown) {
   addToast({ title: webDavErrorMessage(error), color: "danger" });
@@ -370,30 +340,7 @@ const RemoteMusicPage = () => {
                   setSelectedIds([]);
                 }}
               />
-              <Select
-                aria-label="歌曲排序"
-                size="sm"
-                className="w-36"
-                disallowEmptySelection
-                selectedKeys={[listSort.key]}
-                onChange={event => {
-                  const field = sortFields.find(field => field.key === event.target.value);
-                  if (field) setSort({ ...listSort, key: field.key });
-                }}
-              >
-                {sortFields.map(field => (
-                  <SelectItem key={field.key}>{field.name}</SelectItem>
-                ))}
-              </Select>
-              <IconButton
-                aria-label={listSort.descending ? "改为升序" : "改为降序"}
-                tooltip={listSort.descending ? "改为升序" : "改为降序"}
-                variant="flat"
-                isDisabled={listSort.key === "default"}
-                onPress={() => setSort({ ...listSort, descending: !listSort.descending })}
-              >
-                {listSort.descending ? <RiArrowDownLine size={16} /> : <RiArrowUpLine size={16} />}
-              </IconButton>
+              <TrackSort listSort={listSort} setSort={setSort} />
             </div>
           </div>
           <RemoteTracksHeader

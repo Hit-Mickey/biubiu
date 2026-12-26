@@ -105,7 +105,7 @@ async fn handle_webdav_audio(
     let version = track_version(&track);
 
     if cache_audio {
-        if let Some(cached_path) = state.webdav.cached_audio_path(&version) {
+        if let Some(cached_path) = state.webdav.cached_audio_path(&version, track.size) {
             if let Ok(resp) = serve_local_file_range(&cached_path, mime, &req_headers).await {
                 return resp;
             }

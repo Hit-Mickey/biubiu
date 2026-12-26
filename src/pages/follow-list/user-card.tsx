@@ -64,11 +64,11 @@ const UserCard = ({ u, refresh, onSetGroup }: Props) => {
       isHoverable
       isPressable
       onPress={() => navigate(`/user/${u.mid}`)}
-      className="group relative h-full w-full overflow-hidden"
+      className="follow-card group relative h-full w-full min-w-0 overflow-hidden"
     >
-      <CardBody className="flex items-center space-y-2 overflow-hidden p-4">
-        <div className="relative h-32 w-32 flex-none">
-          <Avatar className="text-large h-32 w-32" src={`${u.face}@160w_160h_1c_1s.webp`} name={u.uname} />
+      <CardBody className="follow-body flex items-center space-y-2 overflow-hidden p-4">
+        <div className="follow-avatar relative h-32 w-32 flex-none">
+          <Avatar className="text-large h-full w-full" src={`${u.face}@160w_160h_1c_1s.webp`} name={u.uname} />
           {u.official_verify?.type === 0 && (
             <div className="bg-warning ring-background absolute right-1 bottom-1 flex h-6 w-6 items-center justify-center rounded-full text-white ring-2">
               <RiFlashlightFill size={14} />
@@ -86,7 +86,7 @@ const UserCard = ({ u, refresh, onSetGroup }: Props) => {
         </div>
       </CardBody>
 
-      <div className="bg-background/70 absolute bottom-4 left-1/2 flex w-max -translate-x-1/2 translate-y-20 items-center justify-center rounded-full border border-white/10 px-1 py-1 shadow-lg backdrop-blur-xl backdrop-saturate-150 transition-all duration-300 ease-in-out group-hover:translate-y-0">
+      <div className="follow-actions bg-background/70 absolute bottom-4 left-1/2 flex w-max -translate-x-1/2 translate-y-20 items-center justify-center rounded-full border border-white/10 px-1 py-1 shadow-lg backdrop-blur-xl backdrop-saturate-150 transition-all duration-300 ease-in-out group-hover:translate-y-0">
         <Button
           size="sm"
           variant="light"
@@ -96,7 +96,7 @@ const UserCard = ({ u, refresh, onSetGroup }: Props) => {
           title="设置分组"
           startContent={<RiGroupLine size={18} />}
         >
-          设置分组
+          <span>设置分组</span>
         </Button>
         <Button
           size="sm"
@@ -108,7 +108,7 @@ const UserCard = ({ u, refresh, onSetGroup }: Props) => {
           title="取消关注"
           startContent={<RiUserUnfollowLine size={18} />}
         >
-          取消关注
+          <span>取消关注</span>
         </Button>
       </div>
     </Card>

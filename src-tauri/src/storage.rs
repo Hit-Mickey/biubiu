@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use crate::local_music::LocalMusicItem;
 use crate::state::ProxySettings;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -41,6 +42,10 @@ impl StorageManager {
         conn.execute_batch(
             "PRAGMA journal_mode = WAL;
              PRAGMA synchronous = NORMAL;
+             CREATE TABLE IF NOT EXISTS local_music (
+                 directory TEXT PRIMARY KEY,
+                 tracks TEXT NOT NULL
+             );
              CREATE TABLE IF NOT EXISTS lyrics_cache (
                  track_key TEXT PRIMARY KEY,
                  payload TEXT NOT NULL,
@@ -224,6 +229,15 @@ impl StorageManager {
         }
 
         if name == "app-settings" {
+            if let Some(dirs) = value
+                .pointer("/appSettings/localMusicDirs")
+                .and_then(Value::as_array)
+            {
+                self.db.lock().execute(
+                    "DELETE FROM local_music WHERE directory NOT IN (SELECT value FROM json_each(?1))",
+                    [serde_json::to_string(dirs).map_err(|e| e.to_string())?],
+                ).map_err(|e| e.to_string())?;
+            }
             #[cfg(desktop)]
             if let Some(auto_start) = value
                 .get("appSettings")
@@ -277,6 +291,45 @@ impl StorageManager {
                     })
             })
             .unwrap_or_default()
+    }
+
+    pub fn local_tracks(&self, dir: &str) -> Result<Option<Vec<LocalMusicItem>>, String> {
+        let json: Option<String> = self
+            .db
+            .lock()
+            .query_row(
+                "SELECT tracks FROM local_music WHERE directory = ?1",
+                [dir],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|e| e.to_string())?;
+        Ok(json.and_then(|s| serde_json::from_str(&s).ok()))
+    }
+
+    pub fn save_local_tracks(&self, dir: &str, items: &[LocalMusicItem]) -> Result<(), String> {
+        let json = serde_json::to_string(items).map_err(|e| e.to_string())?;
+        self.db
+            .lock()
+            .execute(
+                "INSERT OR REPLACE INTO local_music(directory, tracks) VALUES (?1, ?2)",
+                params![dir, json],
+            )
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    pub fn remove_local_track(&self, path: &str) -> Result<(), String> {
+        self.db
+            .lock()
+            .execute(
+                "UPDATE local_music SET tracks = json_remove(tracks, '$[' || item.key || ']')
+             FROM (SELECT directory AS dir, j.key FROM local_music, json_each(tracks) AS j
+                   WHERE json_extract(j.value, '$.path') = ?1) AS item WHERE directory = item.dir",
+                [path],
+            )
+            .map_err(|e| e.to_string())?;
+        Ok(())
     }
 
     pub fn get_close_window_option(&self) -> String {
