@@ -249,8 +249,9 @@ const SideNav = ({ drawer }: SideNavProps) => {
       </ScrollContainer>
       {!android && toggleButton}
       {!android && (
+        // 分隔条顶部与 Logo 的窗口拖动区重叠，需显式排除原生拖窗命中。
         <div
-          className="hover:bg-foreground/10 absolute top-0 right-0 h-full w-2 cursor-col-resize bg-transparent"
+          className="window-no-drag hover:bg-foreground/10 absolute top-0 right-0 h-full w-2 cursor-col-resize bg-transparent"
           onMouseDown={onStartResize}
         />
       )}

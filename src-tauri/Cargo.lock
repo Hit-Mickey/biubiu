@@ -365,7 +365,7 @@ dependencies = [
 
 [[package]]
 name = "biubiu"
-version = "2.1.2"
+version = "2.1.3"
 dependencies = [
  "axum",
  "base64 0.22.1",

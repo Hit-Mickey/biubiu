@@ -45,7 +45,7 @@ const initialUser = useUser.getState();
 const initialFavorites = useFavoritesStore.getState();
 const initialSettings = useSettings.getState();
 
-const setPlatform = (platform: "android" | "windows") => {
+const setPlatform = (platform: AppPlatForm) => {
   vi.stubGlobal("__BIUBIU_RUNTIME__", { platform });
   (window as any).electron = {
     getPlatform: () => platform,
@@ -143,6 +143,33 @@ afterEach(async () => {
   (window as any).electron = undefined;
 });
 
+describe("桌面侧栏宽度调整", () => {
+  it.each(["windows", "macos", "linux"] as const)(
+    "keeps the top resize strip outside the window drag region on %s",
+    async platform => {
+      setPlatform(platform);
+      await renderSideNav();
+
+      const sidebar = host.querySelector("#main-sidebar");
+      const grip = sidebar!.querySelector(".cursor-col-resize")!;
+      expect(sidebar?.querySelector(".sidebar-logo")).toHaveClass("window-drag");
+      expect(grip).toHaveClass("window-no-drag");
+
+      const mouse = (target: EventTarget, type: string, clientX: number) =>
+        target.dispatchEvent(new MouseEvent(type, { bubbles: true, cancelable: true, clientX, clientY: 32 }));
+      await act(async () => {
+        mouse(grip, "mousedown", 196);
+        mouse(window, "mousemove", 236);
+      });
+      expect(sidebar).toHaveStyle({ width: "240px" });
+      await act(async () => {
+        mouse(window, "mouseup", 236);
+      });
+      expect(useSettings.getState().sideMenuWidth).toBe(240);
+    },
+  );
+});
+
 describe("Android 侧边栏收藏夹滚动与收起", () => {
   it("shows labels in the phone drawer and closes it without changing the wide-screen preference", async () => {
     const onClose = vi.fn();
@@ -150,6 +177,7 @@ describe("Android 侧边栏收藏夹滚动与收起", () => {
     await renderSideNav({ isOpen: true, onClose });
 
     const drawer = document.querySelector('.phone-navigation[aria-label="导航菜单"]');
+    expect(drawer?.querySelector(".cursor-col-resize")).toBeNull();
     expect(drawer?.querySelector('[aria-label*="侧栏文字"]')).toBeNull();
     expect(drawer?.querySelector('a[href="/local-music"]')?.textContent).toContain("本地音乐");
     expect(drawer?.querySelectorAll('a[href^="/collection/"]')).toHaveLength(64);
@@ -306,6 +334,7 @@ describe("Android 侧边栏收藏夹滚动与收起", () => {
   it("keeps the sidebar toggle above the navigation in both modes", async () => {
     await renderSideNav();
     const sidebar = host.querySelector("#main-sidebar");
+    expect(sidebar?.querySelector(".cursor-col-resize")).toBeNull();
     const firstChild = sidebar?.firstElementChild;
     expect(firstChild?.getAttribute("aria-label")).toBe("收起侧栏文字");
     await pressButton(sidebar?.querySelector('button[aria-label="收起侧栏文字"]'));
