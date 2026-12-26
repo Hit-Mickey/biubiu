@@ -10,6 +10,7 @@ import { formatDuration, formatMillisecond } from "@/common/utils/time";
 import { trackPressProps } from "@/common/utils/track-press";
 import ContextMenu from "@/components/context-menu";
 import AndroidTrack from "@/components/music-list-item/android-track";
+import LibraryCover from "@/components/music-list-item/library-cover";
 
 import OperationMenu, { type LocalOperationItem } from "./operation";
 
@@ -44,6 +45,14 @@ const LocalMusicItemRow = ({
   const android = detectPlatform() === "android";
   const [isOpOpen, setIsOpOpen] = React.useState(false);
   const items = isPlaying ? menus.filter(m => m.key !== "delete") : menus;
+  const artwork = (
+    <LibraryCover
+      id={data.id}
+      revision={`${data.modifiedAt ?? 0}-${data.size}`}
+      title={data.title}
+      size={android ? 44 : 32}
+    />
+  );
 
   const onAction = (key: string) => {
     if (key === "nextplay") onAddToNext();
@@ -57,6 +66,7 @@ const LocalMusicItemRow = ({
       <ContextMenu items={items} onAction={onAction} disabled={isOpOpen}>
         <AndroidTrack
           title={data.title}
+          artwork={artwork}
           artist={data.artist || data.album || "本地音乐"}
           badge={data.format}
           duration={data.duration}
@@ -92,7 +102,10 @@ const LocalMusicItemRow = ({
             </span>
             {!android && !isPlaying && <RiPlayFill size={16} className="hidden align-middle group-hover:inline" />}
           </div>
-          <div className="min-w-0 truncate">{data.title}</div>
+          <div className="flex min-w-0 items-center gap-2">
+            {artwork}
+            <span className="truncate">{data.title}</span>
+          </div>
           <div className="text-foreground-500 flex justify-end text-xs tabular-nums">{filesize(data.size)}</div>
           <div className="text-foreground-500 flex justify-end text-xs">{data.format?.toUpperCase() || "-"}</div>
           <div className="text-foreground-500 flex justify-end text-xs tabular-nums">

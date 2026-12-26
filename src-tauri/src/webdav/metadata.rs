@@ -54,6 +54,8 @@ pub struct StoredTrack {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cover_path: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub sidecar_version: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub lyric_path: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tags_version: Option<String>,
@@ -223,16 +225,6 @@ fn parse_tags_from_bytes_checked(bytes: &[u8], format_hint: &str) -> (ParsedAudi
         result.disc = tag.disk();
         result.track = tag.track();
 
-        if let Some(pic) = tag.pictures().first() {
-            let mime = pic
-                .mime_type()
-                .map(|m| m.as_str().to_string())
-                .unwrap_or_else(|| "image/jpeg".to_string());
-            if !pic.data().is_empty() && pic.data().len() <= 8 * 1024 * 1024 {
-                result.cover = Some((mime, pic.data().to_vec()));
-            }
-        }
-
         if let Some(lyric) = tag.get_string(&ItemKey::Lyrics) {
             let trimmed = lyric.trim();
             if !trimmed.is_empty() {
@@ -242,6 +234,10 @@ fn parse_tags_from_bytes_checked(bytes: &[u8], format_hint: &str) -> (ParsedAudi
         }
     }
 
+    if let Some(pic) = crate::artwork::front_cover(&tagged) {
+        let mime = pic.mime_type().map_or("image/jpeg", |m| m.as_str());
+        result.cover = Some((mime.to_string(), pic.data().to_vec()));
+    }
     (result, true)
 }
 

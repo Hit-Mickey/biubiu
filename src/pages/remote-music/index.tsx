@@ -62,10 +62,7 @@ const RemoteMusicPage = () => {
 
   const list = data?.lists.find(item => item.id === listId) ?? data?.lists[0];
   const listSort = (list && sortOrders?.[list.id]) || defaultSort;
-  const { android, showTools, toggle } = useLibraryTools(
-    "搜索、排序与远程列表管理",
-    Boolean(keyword) || listSort.key !== "default",
-  );
+  const { android, showTools, toggle } = useLibraryTools("管理远程列表");
   const filtered = useMemo(() => {
     if (!list) return [];
     const needle = keyword.trim().toLowerCase();
@@ -286,12 +283,12 @@ const RemoteMusicPage = () => {
             )}
             {toggle}
             <span className="page-heading text-default-500 ml-2 text-xs">{list.tracks.length} 首歌曲</span>
-            {(showTools || keyword) && (
+            {showTools && (
               <span
                 className="text-default-500 min-w-0 flex-1 truncate text-xs"
                 title={`${list.url} · ${list.directory || "/"}`}
               >
-                {showTools ? `${new URL(list.url).host} · ${list.directory || "/"}` : `搜索「${keyword}」`}
+                {`${new URL(list.url).host} · ${list.directory || "/"}`}
               </span>
             )}
           </div>
@@ -346,24 +343,22 @@ const RemoteMusicPage = () => {
                 </Button>
               )}
             </div>
-            {showTools && (
-              <div className="library-filters flex items-center gap-2">
-                <Input
-                  aria-label="搜索远程歌曲"
-                  placeholder="搜索歌曲"
-                  size="sm"
-                  className="w-44"
-                  isClearable
-                  startContent={<RiSearchLine size={16} />}
-                  value={keyword}
-                  onValueChange={value => {
-                    setKeyword(value);
-                    setSelectedIds([]);
-                  }}
-                />
-                <TrackSort listSort={listSort} setSort={setSort} />
-              </div>
-            )}
+            <div className="library-filters flex items-center gap-2">
+              <Input
+                aria-label="搜索远程歌曲"
+                placeholder="搜索歌曲"
+                size="sm"
+                className="w-44"
+                isClearable
+                startContent={<RiSearchLine size={16} />}
+                value={keyword}
+                onValueChange={value => {
+                  setKeyword(value);
+                  setSelectedIds([]);
+                }}
+              />
+              <TrackSort listSort={listSort} setSort={setSort} />
+            </div>
           </div>
           <RemoteTracksHeader
             selecting={selecting}
@@ -381,6 +376,7 @@ const RemoteMusicPage = () => {
             renderItem={(track, row) => (
               <RemoteTrackRow
                 key={track.id}
+                listId={list.id}
                 track={track}
                 number={row.index + 1}
                 active={row.index === activeTrackIndex}

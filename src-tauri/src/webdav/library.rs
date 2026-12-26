@@ -10,8 +10,9 @@ use reqwest::Method;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tauri::{AppHandle, Emitter};
-use tokio::sync::broadcast;
+use tokio::sync::{broadcast, Semaphore};
 
+use crate::artwork::remote_thumbnail;
 use crate::bili_http::BiliHttpClient;
 use crate::storage::StorageManager;
 
@@ -22,8 +23,8 @@ use super::client::{
 };
 use super::crypto::{decrypt_secret, encrypt_secret};
 use super::metadata::{
-    file_stem_and_ext, find_sidecars, is_supported_audio_ext, read_cover_file, read_lyric_file,
-    read_remote_audio_tags, ParsedAudioTags, StoredTrack,
+    file_stem_and_ext, find_sidecars, image_mime_for_ext, is_supported_audio_ext, read_cover_file,
+    read_lyric_file, read_remote_audio_tags, ParsedAudioTags, StoredTrack,
 };
 
 const MAX_BACKUP_BYTES: usize = 8 * 1024 * 1024;
@@ -85,6 +86,8 @@ pub struct WebDavTrackPublic {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub lossless: Option<bool>,
     pub has_cover: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cover_version: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -185,6 +188,7 @@ pub struct WebDavManager {
     pub(crate) playback: super::playback::Playback,
     errors: Mutex<HashMap<String, String>>,
     cover_cache: Mutex<HashMap<String, (String, Vec<u8>)>>,
+    thumbnail_requests: Semaphore,
     app_handle: RwLock<Option<AppHandle>>,
 }
 
@@ -205,6 +209,20 @@ fn password_key(url: &str, username: &str) -> String {
     digest_parts(&[url, username])
 }
 
+fn cover_version(track: &StoredTrack) -> String {
+    if let Some(version) = &track.sidecar_version {
+        return version.clone();
+    }
+    let version = track
+        .tags_version
+        .clone()
+        .unwrap_or_else(|| track_version(track));
+    match &track.cover_path {
+        Some(path) => digest_parts(&[&version, path]),
+        None => version,
+    }
+}
+
 fn to_public_track(t: &StoredTrack) -> WebDavTrackPublic {
     WebDavTrackPublic {
         id: t.id.clone(),
@@ -223,6 +241,9 @@ fn to_public_track(t: &StoredTrack) -> WebDavTrackPublic {
         track: t.track,
         lossless: t.lossless,
         has_cover: t.has_cover,
+        cover_version: t
+            .has_cover
+            .then(|| cover_version(t).chars().take(16).collect()),
     }
 }
 
@@ -247,6 +268,7 @@ impl WebDavManager {
             playback: Default::default(),
             errors: Mutex::new(HashMap::new()),
             cover_cache: Mutex::new(HashMap::new()),
+            thumbnail_requests: Semaphore::new(2),
             app_handle: RwLock::new(None),
         }
     }
@@ -312,6 +334,9 @@ impl WebDavManager {
             return;
         }
         let mut cache = self.cover_cache.lock();
+        if cache.contains_key(version) {
+            return;
+        }
         if cache.len() >= 64
             || cache.values().map(|(_, bytes)| bytes.len()).sum::<usize>() + image.1.len()
                 > MAX_BYTES
@@ -376,6 +401,7 @@ impl WebDavManager {
     pub fn clear_cache(&self) -> Result<(), String> {
         self.playback.discard();
         self.cover_cache.lock().clear();
+        self.storage.clear_webdav_thumbnails();
         self.cache.clear()
     }
 
@@ -572,6 +598,34 @@ impl WebDavManager {
             }
             let entries = client.list(&dir).await.map_err(|e| e.message)?;
             let sidecars = find_sidecars(&entries);
+            // A folder cover can change without any change to the audio files.
+            let covers: HashMap<_, _> = entries
+                .iter()
+                .filter(|e| {
+                    !e.collection
+                        && e.filename
+                            .rsplit_once('.')
+                            .and_then(|(_, ext)| image_mime_for_ext(ext))
+                            .is_some()
+                })
+                .map(|e| {
+                    let key = (
+                        &list.id,
+                        &list.url,
+                        &list.username,
+                        &e.path,
+                        &e.etag,
+                        e.size,
+                        e.modified_at,
+                    );
+                    (
+                        e.path.clone(),
+                        hex::encode(Sha256::digest(
+                            serde_json::to_vec(&key).expect("JSON cover version"),
+                        )),
+                    )
+                })
+                .collect();
 
             for entry in entries {
                 if entry.collection {
@@ -608,6 +662,10 @@ impl WebDavManager {
                     track: None,
                     lossless: None,
                     has_cover: cover_path.is_some(),
+                    sidecar_version: cover_path
+                        .as_ref()
+                        .and_then(|path| covers.get(path))
+                        .cloned(),
                     cover_path,
                     lyric_path,
                     tags_version: None,
@@ -686,15 +744,26 @@ impl WebDavManager {
                     return;
                 }
                 let client_ref = &client;
+                let storage = &this.storage;
                 let updates: Vec<(String, String, ParsedAudioTags)> =
                     stream::iter(chunk.iter().cloned())
                         .map(|track| async move {
                             let ver = track_version(&track);
                             let mut parsed =
                                 read_remote_audio_tags(client_ref, &track).await.ok()?;
-                            let has_cover = parsed.cover.is_some();
-                            if has_cover {
-                                parsed.cover = Some((String::new(), Vec::new()));
+                            // Keep only the presence flag in the batch. Reuse the bytes we
+                            // already fetched, so opening the list needs no second tag scan.
+                            if let Some((_, bytes)) = parsed.cover.as_mut() {
+                                if track.cover_path.is_none() {
+                                    remote_thumbnail(
+                                        storage.clone(),
+                                        format!("dav:{ver}"),
+                                        std::mem::take(bytes),
+                                    )
+                                    .await;
+                                } else {
+                                    *bytes = Vec::new();
+                                }
                             }
                             Some((track.id, ver, parsed))
                         })
@@ -841,29 +910,64 @@ impl WebDavManager {
         Ok(to_public_track(&track))
     }
 
+    pub(crate) async fn track_thumbnail(&self, list_id: &str, track_id: &str) -> Option<Vec<u8>> {
+        let (url, username, track, _) = self.track_details(list_id, track_id).ok()?;
+        // A lazy list must not start probing unplayed audio just because it is visible.
+        if !track.has_cover {
+            return None;
+        }
+        let key = format!("dav:{}", cover_version(&track));
+        if let Some(jpeg) = self.storage.thumbnail(&key) {
+            return Some(jpeg);
+        }
+        let _permit = self.thumbnail_requests.acquire().await.ok()?;
+        if let Some(jpeg) = self.storage.thumbnail(&key) {
+            return Some(jpeg);
+        }
+        let (version, (_, bytes)) = self.fetch_cover(&url, &username, &track).await.ok()??;
+        remote_thumbnail(self.storage.clone(), format!("dav:{version}"), bytes).await
+    }
+
     pub async fn get_track_cover(
         &self,
         list_id: &str,
         track_id: &str,
     ) -> Result<Option<(String, Vec<u8>)>, String> {
         let (url, username, track, _) = self.track_details(list_id, track_id)?;
-        let ver = track_version(&track);
+        let Some((version, image)) = self.fetch_cover(&url, &username, &track).await? else {
+            return Ok(None);
+        };
+        self.remember_cover(&version, &image);
+        Ok(Some(image))
+    }
+
+    // Only playback keeps full-size artwork in memory. A failed sidecar request
+    // must not cache this track's own picture as the whole folder's cover.
+    async fn fetch_cover(
+        &self,
+        url: &str,
+        username: &str,
+        track: &StoredTrack,
+    ) -> Result<Option<(String, (String, Vec<u8>))>, String> {
+        let ver = cover_version(track);
         if let Some(cached) = self.cover_cache.lock().get(&ver).cloned() {
-            return Ok(Some(cached));
+            return Ok(Some((ver, cached)));
         }
 
-        let password = self.resolve_password(&url, &username);
-        let client = self.build_client(&url, &username, &password)?;
+        let password = self.resolve_password(url, username);
+        let client = self.build_client(url, username, &password)?;
         if let Some(ref cover_path) = track.cover_path {
             if let Ok(Some(img)) = read_cover_file(&client, cover_path).await {
-                self.remember_cover(&ver, &img);
-                return Ok(Some(img));
+                return Ok(Some((ver, img)));
+            }
+            let audio_version = track_version(track);
+            if let Some(cached) = self.cover_cache.lock().get(&audio_version).cloned() {
+                return Ok(Some((audio_version, cached)));
             }
         }
-        if let Ok(parsed) = read_remote_audio_tags(&client, &track).await {
+        if let Ok(parsed) = read_remote_audio_tags(&client, track).await {
             if let Some(img) = parsed.cover {
-                self.remember_cover(&ver, &img);
-                return Ok(Some(img));
+                return Ok(Some((track_version(track), img)));
             }
         }
         Ok(None)

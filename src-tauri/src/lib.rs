@@ -1,5 +1,6 @@
 #[cfg(target_os = "android")]
 mod android;
+mod artwork;
 pub mod audio_engine;
 pub mod bili_http;
 pub mod commands;
@@ -286,6 +287,7 @@ pub fn run() {
             let port = tauri::async_runtime::block_on(media_server::start_media_server(
                 media_token,
                 webdav.clone(),
+                storage.clone(),
             ))
             .unwrap_or(0);
             *state.media_port.write() = port;

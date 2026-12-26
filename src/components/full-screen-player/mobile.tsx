@@ -17,6 +17,7 @@ import type { TrackLyrics } from "@/components/lyrics/use-track-lyrics";
 import { resolveMediaUrl } from "@/bridge/media-url";
 import { resolvePrimaryColor } from "@/common/constants/theme";
 import { hexToHsl, isHex } from "@/common/utils/color";
+import { usePhoneDrawer } from "@/common/utils/phone-drawer";
 import { formatUrlProtocol, openBiliVideoLink } from "@/common/utils/url";
 import { userProfileOptions } from "@/common/utils/user-profile";
 import AudioWaveform from "@/components/audio-waveform";
@@ -222,8 +223,10 @@ function PhonePlayer({ lyrics }: { lyrics: TrackLyrics }) {
 export default function MobilePlayer({ lyrics }: { lyrics: TrackLyrics }) {
   const isOpen = useModalStore(s => s.isFullScreenPlayerOpen);
   const close = useModalStore(s => s.closeFullScreenPlayer);
+  const drawerMotion = usePhoneDrawer("bottom");
   return (
     <Drawer
+      {...drawerMotion}
       isOpen={isOpen}
       onClose={close}
       placement="bottom"
@@ -233,7 +236,7 @@ export default function MobilePlayer({ lyrics }: { lyrics: TrackLyrics }) {
       hideCloseButton
     >
       <DrawerContent aria-label="正在播放" className="full-player bg-background overflow-hidden">
-        {isOpen && <PhonePlayer lyrics={lyrics} />}
+        <PhonePlayer lyrics={lyrics} />
       </DrawerContent>
     </Drawer>
   );

@@ -12,6 +12,7 @@ interface Props {
   title: ReactNode;
   artist?: string;
   cover?: string;
+  artwork?: ReactNode;
   badge?: string;
   views?: number;
   duration?: number | string;
@@ -27,6 +28,7 @@ export default function AndroidTrack({
   title,
   artist,
   cover,
+  artwork,
   badge,
   views,
   duration,
@@ -44,7 +46,8 @@ export default function AndroidTrack({
     >
       {leading}
       <div {...trackPressProps(onPlay)} className="flex h-full min-w-0 flex-1 items-center gap-3 text-left">
-        {!compact && !leading && (
+        {!compact && artwork}
+        {!compact && !artwork && !leading && (
           <Image
             removeWrapper
             src={cover}

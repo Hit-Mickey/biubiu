@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, test } from "vitest";
 
-import { resolveMediaUrl, setMediaServerConfig } from "@/bridge/media-url";
+import { libraryThumbnailUrl, resolveMediaUrl, setMediaServerConfig } from "@/bridge/media-url";
 import { backupFormat, backupNamePattern, isDesktopBackup, maxBackupBytes } from "@shared/desktop-backup";
 import { webDavMediaUrl } from "@shared/webdav";
 
@@ -25,6 +25,19 @@ describe("WebDAV shared helpers and media URL rewriting", () => {
     window.__BIUBIU_RUNTIME__ = { platform: "android" };
     expect(resolveMediaUrl("http://i0.hdslb.com/bfs/a.jpg")).toBe("https://i0.hdslb.com/bfs/a.jpg");
     expect(resolveMediaUrl("http://nas.example/music/a.jpg")).toBe("http://nas.example/music/a.jpg");
+  });
+
+  test("requests versioned library thumbnails only by ID and with the current session token", () => {
+    expect(libraryThumbnailUrl("song")).toBeUndefined();
+    setMediaServerConfig("http://127.0.0.1:45678/", "secret+token");
+    expect(libraryThumbnailUrl("song", undefined, "12-400")).toBe(
+      "http://127.0.0.1:45678/thumbnail/local/song?token=secret%2Btoken&v=12-400",
+    );
+    expect(libraryThumbnailUrl("song", "list-1", "v1")).toBe(
+      "http://127.0.0.1:45678/thumbnail/webdav/list-1/song?token=secret%2Btoken&v=v1",
+    );
+    expect(libraryThumbnailUrl("song", "../list")).toBeUndefined();
+    expect(libraryThumbnailUrl("file:///music.mp3")).toBeUndefined();
   });
 
   test("rewrites biu-webdav URLs to loopback HTTP endpoints under Tauri runtime", () => {

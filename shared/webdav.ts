@@ -32,6 +32,7 @@ export interface WebDavTrack {
   track?: number;
   lossless?: boolean;
   hasCover: boolean;
+  coverVersion?: string;
 }
 
 export interface WebDavList extends WebDavListConfig {

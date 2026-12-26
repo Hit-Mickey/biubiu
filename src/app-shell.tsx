@@ -2,6 +2,7 @@ import type { ComponentProps, PropsWithChildren } from "react";
 
 import { HeroUIProvider, ToastProvider } from "@heroui/react";
 
+import { detectPlatform } from "./bridge/env";
 import Theme from "./components/theme";
 
 import "overlayscrollbars/overlayscrollbars.css";
@@ -11,7 +12,7 @@ type NavigationProps = Pick<ComponentProps<typeof HeroUIProvider>, "navigate" | 
 
 export default function AppShell({ children, ...navigation }: PropsWithChildren<NavigationProps>) {
   return (
-    <HeroUIProvider {...navigation} locale="zh-CN">
+    <HeroUIProvider {...navigation} locale="zh-CN" disableRipple={detectPlatform() === "android"}>
       <ToastProvider
         placement="bottom-right"
         toastOffset={90}

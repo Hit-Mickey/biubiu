@@ -84,6 +84,156 @@ fn local_music_persists_per_root_including_empty_directories_and_removes_deleted
     assert!(db.local_tracks("empty").unwrap().is_some());
 }
 
+fn tagged_mp3() -> Vec<u8> {
+    fn syncsafe(n: usize) -> [u8; 4] {
+        [21, 14, 7, 0].map(|shift| ((n >> shift) & 127) as u8)
+    }
+    let rgb = image::RgbImage::from_pixel(240, 180, image::Rgb([12, 128, 243]));
+    let mut picture = b"\x03image/jpeg\0\x03\0".to_vec();
+    image::codecs::jpeg::JpegEncoder::new(&mut picture)
+        .encode_image(&rgb)
+        .unwrap();
+    let mut bytes = b"ID3\x04\0\0".to_vec();
+    bytes.extend(syncsafe(10 + picture.len()));
+    bytes.extend(b"APIC");
+    bytes.extend(syncsafe(picture.len()));
+    bytes.extend([0, 0]);
+    bytes.extend(picture);
+    for _ in 0..5 {
+        bytes.extend([0xff, 0xfb, 0x90, 0x00]);
+        bytes.extend([0; 413]);
+    }
+    bytes
+}
+
+async fn check_thumbnail(url: &str) {
+    let res = reqwest::get(url).await.unwrap();
+    assert_eq!(res.status(), 200);
+    assert_eq!(res.headers()["content-type"], "image/jpeg");
+    let jpg = res.bytes().await.unwrap();
+    assert!(jpg.len() <= 24 * 1024);
+    let rgb = image::load_from_memory(&jpg).unwrap().to_rgb8();
+    assert_eq!(rgb.dimensions(), (128, 96));
+    assert!(rgb.get_pixel(64, 48)[2] > 220);
+}
+
+#[tokio::test]
+async fn saved_local_list_serves_only_member_artwork_and_invalidates_after_removal() {
+    use biubiu_lib::{
+        bili_http::BiliHttpClient, local_music::scan_local_music, media_server::start_media_server,
+        state::ProxySettings, webdav::library::WebDavManager,
+    };
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().to_string_lossy().into_owned();
+    let path = root.path().join("art.mp3");
+    let mp3 = tagged_mp3();
+    std::fs::write(&path, &mp3).unwrap();
+    let tracks = scan_local_music(vec![dir.clone()]).unwrap();
+    {
+        let db = StorageManager::new(root.path().into()).unwrap();
+        db.store_set(
+            "app-settings",
+            serde_json::json!({"appSettings":{"localMusicDirs":[&dir]}}),
+        )
+        .unwrap();
+        db.save_local_tracks(&dir, &tracks).unwrap();
+    }
+    let db = Arc::new(StorageManager::new(root.path().into()).unwrap());
+    let http = Arc::new(BiliHttpClient::new(root.path().into(), ProxySettings::default()).unwrap());
+    let lib = Arc::new(WebDavManager::new(db.clone(), http));
+    let port = start_media_server("test".into(), lib, db.clone())
+        .await
+        .unwrap();
+    let base = format!("http://127.0.0.1:{port}/thumbnail/local/{}", tracks[0].id);
+    assert_eq!(reqwest::get(&base).await.unwrap().status(), 403);
+    let url = format!("{base}?token=test");
+    check_thumbnail(&url).await;
+    // Changing a file's tag must invalidate its previous thumbnail even with the same ID.
+    std::fs::write(&path, &mp3[mp3.len() - 5 * 417..]).unwrap();
+    db.save_local_tracks(&dir, &scan_local_music(vec![dir.clone()]).unwrap())
+        .unwrap();
+    assert_eq!(reqwest::get(&url).await.unwrap().status(), 204);
+    std::fs::write(&path, &mp3).unwrap();
+    db.save_local_tracks(&dir, &tracks).unwrap();
+    check_thumbnail(&url).await;
+    db.remove_local_track(&tracks[0].path).unwrap();
+    assert_eq!(reqwest::get(&url).await.unwrap().status(), 204);
+}
+
+#[tokio::test]
+async fn webdav_thumbnails_reuse_tag_probe_and_respect_lazy_lists_and_cache_clear() {
+    use axum::{extract::Request, http::StatusCode, response::IntoResponse, routing::any, Router};
+    use biubiu_lib::{
+        bili_http::BiliHttpClient, media_server::start_media_server, state::ProxySettings,
+        webdav::library::WebDavManager,
+    };
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let requests = Arc::new(AtomicUsize::new(0));
+    let counter = requests.clone();
+    let mp3 = tagged_mp3();
+    let router = Router::new().fallback(any(move |req: Request| {
+        let count = counter.clone();
+        let mp3 = mp3.clone();
+        async move {
+            match req.method().as_str() {
+                "PROPFIND" => (StatusCode::MULTI_STATUS, format!(
+                    r#"<D:multistatus xmlns:D="DAV:"><D:response><D:href>/dav/art.mp3</D:href><D:propstat><D:prop><D:getcontentlength>{}</D:getcontentlength><D:resourcetype/></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response></D:multistatus>"#,mp3.len())).into_response(),
+                "GET" => {
+                    assert!(req.headers().contains_key("range"));
+                    count.fetch_add(1, Ordering::SeqCst);
+                    mp3.into_response()
+                }
+                _ => StatusCode::NOT_FOUND.into_response(),
+            }
+        }
+    }));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/dav/", listener.local_addr().unwrap());
+    let server = tokio::spawn(async { axum::serve(listener, router).await.unwrap() });
+    let root = tempfile::tempdir().unwrap();
+    let db = Arc::new(StorageManager::new(root.path().into()).unwrap());
+    let lists = ["lazy", "eager"].map(|id| {
+        serde_json::json!({
+            "id":id,"name":id,"url":url,"username":"","directory":"",
+            "includeSubdirectories":false,"lazyMetadata":id=="lazy","removeRemoteFiles":false
+        })
+    });
+    db.write_json("webdav", &serde_json::json!({"lists":lists}))
+        .unwrap();
+    let http = Arc::new(BiliHttpClient::new(root.path().into(), ProxySettings::default()).unwrap());
+    let lib = Arc::new(WebDavManager::new(db.clone(), http));
+    let port = start_media_server("test".into(), lib.clone(), db)
+        .await
+        .unwrap();
+    let base = format!("http://127.0.0.1:{port}/thumbnail/webdav");
+    lib.refresh_list("lazy").await.unwrap();
+    let id = lib.get_library().lists[0].tracks[0].id.clone();
+    let lazy = format!("{base}/lazy/{id}?token=test");
+    assert_eq!(reqwest::get(&lazy).await.unwrap().status(), 204);
+    assert_eq!(requests.load(Ordering::SeqCst), 0);
+    let tagged = lib.get_track_metadata("lazy", &id).await.unwrap();
+    assert!(tagged.has_cover && tagged.cover_version.is_some());
+    check_thumbnail(&lazy).await;
+    assert_eq!(requests.load(Ordering::SeqCst), 1);
+    lib.refresh_list("eager").await.unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while !lib.get_library().lists[1].tracks[0].has_cover {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let id = lib.get_library().lists[1].tracks[0].id.clone();
+    let eager = format!("{base}/eager/{id}?token=test");
+    check_thumbnail(&eager).await;
+    check_thumbnail(&eager).await;
+    assert_eq!(requests.load(Ordering::SeqCst), 2);
+    lib.clear_cache().unwrap();
+    check_thumbnail(&eager).await;
+    assert_eq!(requests.load(Ordering::SeqCst), 3);
+    server.abort();
+}
+
 #[test]
 fn embedded_id3_lyrics_include_user_text_and_synchronized_frames() {
     let dir = tempfile::tempdir().unwrap();
@@ -578,7 +728,9 @@ async fn webdav_reopens_saved_track_over_a_new_media_server_after_cache_clear() 
     WebDavCache::new(root.path()).clear().unwrap();
     let new = library();
     assert!(new.cached_audio_path(&version, track.size).is_none());
-    let port = start_media_server("fresh".to_string(), new).await.unwrap();
+    let port = start_media_server("fresh".to_string(), new, Arc::new(db))
+        .await
+        .unwrap();
     tokio::task::spawn_blocking(move || {
         let client = reqwest::blocking::Client::builder()
             .no_proxy()

@@ -5,7 +5,7 @@ import { RiEqualizerLine, RiCloseLine } from "@remixicon/react";
 import { detectPlatform } from "@/bridge/env";
 import IconButton from "@/components/icon-button";
 
-// Keep the selected directory, sort and search in the page state while the controls are folded.
+// Only administrative actions fold away on mobile.
 export function useLibraryTools(label: string, active = false) {
   const android = detectPlatform() === "android";
   const [expanded, setExpanded] = useState(false);

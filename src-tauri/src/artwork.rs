@@ -1,0 +1,146 @@
+use std::fs::File;
+use std::io::{BufReader, Cursor};
+use std::sync::Arc;
+
+use image::{codecs::jpeg::JpegEncoder, ImageReader, Limits};
+use lofty::config::{ParseOptions, ParsingMode};
+use lofty::file::{TaggedFile, TaggedFileExt};
+use lofty::picture::{Picture, PictureType};
+use lofty::probe::Probe;
+use tokio::sync::Semaphore;
+
+use crate::storage::StorageManager;
+
+// A large embedded cover can occupy tens of MiB when decoded. Share one decoder
+// between background tag scans and requests from all visible lists.
+static DECODER: Semaphore = Semaphore::const_new(1);
+
+pub(crate) fn front_cover(file: &TaggedFile) -> Option<&Picture> {
+    file.tags()
+        .iter()
+        .flat_map(|tag| tag.pictures())
+        .filter(|p| !p.data().is_empty() && p.data().len() <= 8 * 1024 * 1024)
+        .min_by_key(|p| p.pic_type() != PictureType::CoverFront)
+}
+
+fn thumbnail(bytes: &[u8]) -> Option<Vec<u8>> {
+    let mut reader = ImageReader::new(Cursor::new(bytes))
+        .with_guessed_format()
+        .ok()?;
+    let mut limits = Limits::default();
+    limits.max_image_width = Some(4096);
+    limits.max_image_height = Some(4096);
+    limits.max_alloc = Some(48 * 1024 * 1024);
+    reader.limits(limits);
+    let image = reader.decode().ok()?.thumbnail(128, 128).into_rgb8();
+    let mut jpeg = Vec::new();
+    JpegEncoder::new_with_quality(&mut jpeg, 84)
+        .encode(
+            &image,
+            image.width(),
+            image.height(),
+            image::ExtendedColorType::Rgb8,
+        )
+        .ok()?;
+    Some(jpeg)
+}
+
+async fn decode(work: impl FnOnce() -> Option<Vec<u8>> + Send + 'static) -> Option<Vec<u8>> {
+    let permit = DECODER.acquire().await.ok()?;
+    tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        work()
+    })
+    .await
+    .ok()?
+}
+
+pub(crate) async fn remote_thumbnail(
+    storage: Arc<StorageManager>,
+    version: String,
+    bytes: Vec<u8>,
+) -> Option<Vec<u8>> {
+    decode(move || {
+        let jpeg = thumbnail(&bytes)?;
+        storage.cache_thumbnail(&version, &jpeg);
+        Some(jpeg)
+    })
+    .await
+}
+
+fn embedded_thumbnail(file: File) -> Option<Vec<u8>> {
+    let tagged = Probe::new(BufReader::new(file))
+        .options(
+            ParseOptions::new()
+                .read_properties(false)
+                .parsing_mode(ParsingMode::Relaxed),
+        )
+        .guess_file_type()
+        .ok()?
+        .read()
+        .ok()?;
+    // Only cache absence after a successful tag read, never after an I/O error.
+    match front_cover(&tagged) {
+        Some(picture) => thumbnail(picture.data()),
+        None => Some(Vec::new()),
+    }
+}
+
+pub(crate) async fn local_thumbnail(storage: Arc<StorageManager>, id: String) -> Option<Vec<u8>> {
+    decode(move || {
+        let (dir, path, version) = storage.local_cover_file(&id)?;
+        if !storage.get_local_music_dirs().contains(&dir) {
+            return None;
+        }
+        if let Some(jpeg) = storage.thumbnail(&version) {
+            return Some(jpeg);
+        }
+        #[cfg(desktop)]
+        let file = {
+            let path = std::fs::canonicalize(path).ok()?;
+            if path.parent()? != std::fs::canonicalize(dir).ok()? {
+                return None;
+            }
+            File::open(path).ok()?
+        };
+        #[cfg(target_os = "android")]
+        let file = crate::android::open_document(&path).ok()?;
+        let jpeg = embedded_thumbnail(file)?;
+        storage.cache_thumbnail(&version, &jpeg);
+        Some(jpeg)
+    })
+    .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn flac_picture_without_text_tags_uses_front_cover_before_back() {
+        let front = include_bytes!("../icons/128x128.png");
+        let back = include_bytes!("../icons/32x32.png");
+        let mut bytes = b"fLaC\x00\x00\x00\x22".to_vec();
+        bytes.extend([0; 34]);
+        for (kind, width, data) in [(4u32, 32u32, &back[..]), (3, 128, &front[..])] {
+            let mut block = kind.to_be_bytes().to_vec();
+            block.extend(9u32.to_be_bytes());
+            block.extend(b"image/png");
+            for value in [0, width, width, 32, 0, data.len() as u32] {
+                block.extend(value.to_be_bytes());
+            }
+            block.extend(data);
+            bytes.push(if kind == 3 { 0x86 } else { 6 });
+            bytes.extend(&(block.len() as u32).to_be_bytes()[1..]);
+            bytes.extend(block);
+        }
+        let mut file = tempfile::tempfile().unwrap();
+        use std::io::{Seek, Write};
+        file.write_all(&bytes).unwrap();
+        file.rewind().unwrap();
+        let thumbnail = embedded_thumbnail(file).expect("local FLAC picture");
+        assert_eq!(thumbnail, super::thumbnail(front).unwrap());
+        let parsed = crate::webdav::metadata::parse_tags_from_bytes(&bytes, "flac");
+        assert_eq!(parsed.cover.unwrap().1, front);
+    }
+}

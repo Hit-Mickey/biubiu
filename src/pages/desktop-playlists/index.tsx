@@ -9,6 +9,7 @@ import Empty from "@/components/empty";
 import IconButton from "@/components/icon-button";
 import LocatePlayingButton from "@/components/locate-playing-button";
 import AndroidTrack from "@/components/music-list-item/android-track";
+import LibraryCover from "@/components/music-list-item/library-cover";
 import { MobileTrackMenu } from "@/components/music-list-item/operation";
 import { useLibraryTools } from "@/components/music-list-item/use-library-tools";
 import { type ScrollRefObject } from "@/components/scroll-container";
@@ -278,10 +279,19 @@ export default function DesktopPlaylistsPage() {
               const title =
                 track.type === "mv" && track.pageTitle ? `${track.title} · ${track.pageTitle}` : track.title;
               const source = track.source === "local" ? "本地" : track.source === "webdav" ? "WebDAV" : "B 站";
+              const artwork = (
+                <LibraryCover
+                  id={track.source ? track.id : undefined}
+                  listId={track.source === "webdav" ? track.webDavListId : undefined}
+                  title={title}
+                  size={android ? 44 : 32}
+                />
+              );
               if (android)
                 return (
                   <AndroidTrack
                     title={title}
+                    artwork={artwork}
                     artist={source}
                     views={track.source ? undefined : track.playCount}
                     current={row.index === activeTrackIndex}
@@ -315,6 +325,7 @@ export default function DesktopPlaylistsPage() {
                   className="hover:bg-content2 aria-[current=true]:bg-primary/15 aria-[current=true]:text-primary flex h-11 items-center gap-3 rounded-md px-2 text-sm"
                 >
                   <span className="text-default-400 w-7 text-right text-xs">{row.index + 1}</span>
+                  {artwork}
                   <span className="min-w-0 flex-1 truncate" title={track.title}>
                     {title}
                   </span>

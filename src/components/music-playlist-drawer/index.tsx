@@ -5,6 +5,7 @@ import { RiDeleteBinLine, RiFocus3Line } from "@remixicon/react";
 import { uniqBy } from "es-toolkit/array";
 
 import { detectPlatform } from "@/bridge/env";
+import { usePhoneDrawer } from "@/common/utils/phone-drawer";
 import { openBiliVideoLink } from "@/common/utils/url";
 import { type ScrollRefObject } from "@/components/scroll-container";
 import { VirtualList } from "@/components/virtual-list";
@@ -20,6 +21,7 @@ const RowHeight = 64;
 
 const PlayListDrawer = () => {
   const android = detectPlatform() === "android";
+  const drawerMotion = usePhoneDrawer("bottom");
   const scrollRef = useRef<ScrollRefObject | null>(null);
   const isOpen = useModalStore(s => s.isPlayListDrawerOpen);
   const setOpen = useModalStore(s => s.setPlayListDrawerOpen);
@@ -121,7 +123,7 @@ const PlayListDrawer = () => {
       backdrop={android ? "opaque" : "transparent"}
       size={android ? "2xl" : "sm"}
       hideCloseButton={!android}
-      disableAnimation
+      {...(android ? drawerMotion : { disableAnimation: true })}
       isOpen={isOpen}
       onOpenChange={setOpen}
       classNames={{

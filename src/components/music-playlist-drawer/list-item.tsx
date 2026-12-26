@@ -8,6 +8,7 @@ import { detectPlatform } from "@/bridge/env";
 import { trackPressProps } from "@/common/utils/track-press";
 import Image from "@/components/image";
 import AndroidTrack from "@/components/music-list-item/android-track";
+import LibraryCover from "@/components/music-list-item/library-cover";
 import OperationMenu from "@/components/music-list-item/operation";
 import { useTrackMenu } from "@/components/music-list-item/use-track-menu";
 import { isBilibiliSource, type PlayData } from "@/store/play-list";
@@ -33,11 +34,15 @@ const ListItem = ({ data, isLogin, isPlaying, onAction, onClose, onPress }: Prop
     onClose,
   );
   const [isOpen, setIsOpen] = useState(false);
+  const artwork = !isBilibili && (
+    <LibraryCover id={data.id} listId={data.webDavListId} title={data.title} size={android ? 44 : 48} />
+  );
 
   if (android) {
     return (
       <AndroidTrack
         title={data.pageTitle || data.title}
+        artwork={artwork}
         cover={data.pageCover || data.cover}
         artist={data.ownerName || (data.source === "local" ? "本地音乐" : data.source === "webdav" ? "WebDAV" : "B 站")}
         views={data.playCount}
@@ -63,15 +68,17 @@ const ListItem = ({ data, isLogin, isPlaying, onAction, onClose, onPress }: Prop
     >
       <div className="m-0 flex min-w-0 flex-1 items-center">
         <div className="relative h-12 w-12 flex-none">
-          <Image
-            removeWrapper
-            radius="md"
-            src={data.cover}
-            alt={data.title}
-            width={48}
-            height={48}
-            emptyPlaceholder={<RiMusic2Line className="text-default-500" />}
-          />
+          {artwork || (
+            <Image
+              removeWrapper
+              radius="md"
+              src={data.cover}
+              alt={data.title}
+              width={48}
+              height={48}
+              emptyPlaceholder={<RiMusic2Line className="text-default-500" />}
+            />
+          )}
           {!android && !isPlaying && (
             <div className="absolute inset-0 z-20 flex items-center justify-center rounded-md bg-[rgba(0,0,0,0.35)] opacity-0 group-hover:opacity-100">
               <RiPlayFill size={20} className="text-white transition-transform duration-200 group-hover:scale-110" />

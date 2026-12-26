@@ -12,6 +12,8 @@ use reqwest::Method;
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
 use tokio_util::io::ReaderStream;
 
+use crate::artwork::local_thumbnail;
+use crate::storage::StorageManager;
 use crate::webdav::client::audio_mime_type;
 use crate::webdav::library::{track_version, WebDavManager};
 
@@ -19,11 +21,25 @@ use crate::webdav::library::{track_version, WebDavManager};
 struct MediaServerState {
     token: String,
     webdav: Arc<WebDavManager>,
+    storage: Arc<StorageManager>,
 }
 
-pub async fn start_media_server(token: String, webdav: Arc<WebDavManager>) -> Result<u16, String> {
-    let state = MediaServerState { token, webdav };
+pub async fn start_media_server(
+    token: String,
+    webdav: Arc<WebDavManager>,
+    storage: Arc<StorageManager>,
+) -> Result<u16, String> {
+    let state = MediaServerState {
+        token,
+        webdav,
+        storage,
+    };
     let app = Router::new()
+        .route("/thumbnail/local/{track_id}", get(handle_thumbnail))
+        .route(
+            "/thumbnail/webdav/{list_id}/{track_id}",
+            get(handle_thumbnail),
+        )
         .route(
             "/webdav/cover/{list_id}/{track_id}",
             get(handle_webdav_cover),
@@ -50,6 +66,37 @@ fn check_token(state: &MediaServerState, query: &HashMap<String, String>) -> boo
         .get("token")
         .map(|t| t == &state.token)
         .unwrap_or(false)
+}
+
+async fn handle_thumbnail(
+    State(state): State<MediaServerState>,
+    Path(mut path): Path<HashMap<String, String>>,
+    Query(query): Query<HashMap<String, String>>,
+) -> Response {
+    if !check_token(&state, &query) {
+        return Response::builder()
+            .status(StatusCode::FORBIDDEN)
+            .body(Body::empty())
+            .unwrap();
+    }
+    let id = path.remove("track_id").unwrap_or_default();
+    let image = match path.get("list_id") {
+        Some(list) => state.webdav.track_thumbnail(list, &id).await,
+        None => local_thumbnail(state.storage, id).await,
+    };
+    match image.filter(|data| !data.is_empty()) {
+        Some(bytes) => Response::builder()
+            .header("Content-Type", "image/jpeg")
+            .header("Cache-Control", "private, max-age=300")
+            .header("X-Content-Type-Options", "nosniff")
+            .body(Body::from(bytes))
+            .unwrap(),
+        None => Response::builder()
+            .status(StatusCode::NO_CONTENT)
+            .header("Cache-Control", "no-store")
+            .body(Body::empty())
+            .unwrap(),
+    }
 }
 
 async fn handle_webdav_cover(

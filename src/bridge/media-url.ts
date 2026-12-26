@@ -24,6 +24,15 @@ function getMediaServerConfig() {
   return { base: mediaBase, token: mediaToken };
 }
 
+/** Only opaque library IDs cross the media bridge. Never persist the session token in the queue. */
+export function libraryThumbnailUrl(id: string, listId?: string, revision?: string | number) {
+  const { base, token } = getMediaServerConfig();
+  if (!base || !token || !/^[\w-]+$/.test(id) || (listId !== undefined && !/^[\w-]+$/.test(listId))) return;
+  const route = listId ? `webdav/${listId}` : "local";
+  const version = revision == null ? "" : `&v=${encodeURIComponent(revision)}`;
+  return `${base}/thumbnail/${route}/${id}?token=${encodeURIComponent(token)}${version}`;
+}
+
 /**
  * Resolve biu-webdav:// URLs to loopback HTTP URLs when running under Tauri.
  * Standard http(s) URLs pass through unchanged.

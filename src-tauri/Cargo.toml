@@ -1,6 +1,6 @@
 [package]
 name = "biubiu"
-version = "2.1.1"
+version = "2.1.2"
 description = "Cross-platform music player for Bilibili, local files and WebDAV"
 authors = ["Hit-Mickey"]
 edition = "2021"
@@ -52,7 +52,7 @@ uuid = { version = "1", features = ["v4"] }
 chrono = { version = "0.4", features = ["serde"] }
 dirs = "5"
 semver = "1"
-image = { version = "0.25", default-features = false, features = ["png", "ico"] }
+image = { version = "0.25", default-features = false, features = ["png", "ico", "jpeg", "webp", "gif"] }
 
 [target.'cfg(not(target_os = "android"))'.dependencies]
 tauri = { version = "2", features = ["tray-icon", "image-png", "image-ico", "macos-private-api"] }

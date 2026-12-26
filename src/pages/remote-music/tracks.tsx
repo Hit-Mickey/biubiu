@@ -13,6 +13,7 @@ import { trackPressProps } from "@/common/utils/track-press";
 import ContextMenu from "@/components/context-menu";
 import IconButton from "@/components/icon-button";
 import AndroidTrack from "@/components/music-list-item/android-track";
+import LibraryCover from "@/components/music-list-item/library-cover";
 
 import OperationMenu, { type LocalOperationItem } from "../local-music/operation";
 
@@ -75,6 +76,7 @@ const menus: LocalOperationItem[] = [
 ];
 
 interface RowProps {
+  listId: string;
   track: WebDavTrack;
   number: number;
   active: boolean;
@@ -84,13 +86,24 @@ interface RowProps {
   onAction: (key: string) => void;
 }
 
-export function RemoteTrackRow({ track, number, active, selecting, selected, onSelect, onAction }: RowProps) {
+export function RemoteTrackRow({ listId, track, number, active, selecting, selected, onSelect, onAction }: RowProps) {
   const [menuOpen, setMenuOpen] = useState(false);
-  if (detectPlatform() === "android") {
+  const android = detectPlatform() === "android";
+  const artwork = (
+    <LibraryCover
+      id={track.hasCover ? track.id : undefined}
+      listId={listId}
+      revision={track.coverVersion ?? track.modifiedAt}
+      title={track.title}
+      size={android ? 44 : 32}
+    />
+  );
+  if (android) {
     return (
       <ContextMenu items={menus} onAction={onAction} disabled={menuOpen}>
         <AndroidTrack
           title={track.title}
+          artwork={artwork}
           artist={track.artist || track.album || "WebDAV"}
           badge={track.format}
           duration={track.duration}
@@ -136,8 +149,9 @@ export function RemoteTrackRow({ track, number, active, selecting, selected, onS
             <RiPlayFill size={16} className="hidden group-focus-within:block group-hover:block" />
           </IconButton>
         )}
-        <span className="truncate font-medium" title={filename}>
-          {track.title}
+        <span className="flex min-w-0 items-center gap-2 font-medium" title={filename}>
+          {artwork}
+          <span className="truncate">{track.title}</span>
         </span>
         <span className="text-default-500 truncate" title={track.artist}>
           {track.artist || "—"}

@@ -153,7 +153,10 @@ export default function Lyrics({
                   <div
                     key={`${line.time}-${index}`}
                     className={clsx(
-                      "w-full transform-none py-2 transition-all duration-300 ease-out",
+                      "w-full transform-none py-2 ease-out",
+                      mobile
+                        ? "transition-opacity duration-150 motion-reduce:transition-none"
+                        : "transition-all duration-300",
                       centered ? "text-center" : "text-left",
                       active ? "font-extrabold opacity-100" : "font-normal opacity-60",
                     )}

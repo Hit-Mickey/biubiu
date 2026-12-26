@@ -37,6 +37,10 @@ impl StorageManager {
                  directory TEXT PRIMARY KEY,
                  tracks TEXT NOT NULL
              );
+             CREATE TABLE IF NOT EXISTS cover_thumbnails (
+                 version TEXT UNIQUE NOT NULL,
+                 jpeg BLOB NOT NULL
+             );
              CREATE TABLE IF NOT EXISTS lyrics_cache (
                  track_key TEXT PRIMARY KEY,
                  payload TEXT NOT NULL,
@@ -216,10 +220,15 @@ impl StorageManager {
                 .pointer("/appSettings/localMusicDirs")
                 .and_then(Value::as_array)
             {
-                self.db.lock().execute(
+                let db = self.db.lock();
+                let removed = db.execute(
                     "DELETE FROM local_music WHERE directory NOT IN (SELECT value FROM json_each(?1))",
                     [serde_json::to_string(dirs).map_err(|e| e.to_string())?],
                 ).map_err(|e| e.to_string())?;
+                if removed > 0 {
+                    db.execute_batch("DROP TABLE IF EXISTS temp.local_cover_files")
+                        .map_err(|e| e.to_string())?;
+                }
             }
             #[cfg(desktop)]
             if let Some(auto_start) = value
@@ -292,27 +301,88 @@ impl StorageManager {
 
     pub fn save_local_tracks(&self, dir: &str, items: &[LocalMusicItem]) -> Result<(), String> {
         let json = serde_json::to_string(items).map_err(|e| e.to_string())?;
-        self.db
-            .lock()
-            .execute(
-                "INSERT OR REPLACE INTO local_music(directory, tracks) VALUES (?1, ?2)",
-                params![dir, json],
-            )
+        let db = self.db.lock();
+        db.execute(
+            "INSERT OR REPLACE INTO local_music(directory, tracks) VALUES (?1, ?2)",
+            params![dir, json],
+        )
+        .map_err(|e| e.to_string())?;
+        db.execute_batch("DROP TABLE IF EXISTS temp.local_cover_files")
             .map_err(|e| e.to_string())?;
         Ok(())
     }
 
     pub fn remove_local_track(&self, path: &str) -> Result<(), String> {
-        self.db
-            .lock()
-            .execute(
-                "UPDATE local_music SET tracks = json_remove(tracks, '$[' || item.key || ']')
+        let db = self.db.lock();
+        db.execute(
+            "UPDATE local_music SET tracks = json_remove(tracks, '$[' || item.key || ']')
              FROM (SELECT directory AS dir, j.key FROM local_music, json_each(tracks) AS j
                    WHERE json_extract(j.value, '$.path') = ?1) AS item WHERE directory = item.dir",
-                [path],
-            )
+            [path],
+        )
+        .map_err(|e| e.to_string())?;
+        db.execute_batch("DROP TABLE IF EXISTS temp.local_cover_files")
             .map_err(|e| e.to_string())?;
         Ok(())
+    }
+
+    // Index the existing per-directory JSON once on demand, including pre-upgrade libraries.
+    // The media endpoint accepts only a track ID, never a path supplied by the WebView.
+    pub(crate) fn local_cover_file(&self, id: &str) -> Option<(String, String, String)> {
+        let db = self.db.lock();
+        db.execute_batch(
+            "CREATE TEMP TABLE IF NOT EXISTS local_cover_files AS
+             SELECT directory, j.value ->> '$.id' AS id, j.value ->> '$.path' AS path,
+                    printf('local:%s:%d:%d', j.value ->> '$.id', j.value ->> '$.size',
+                           j.value ->> '$.modifiedAt') AS version
+             FROM local_music, json_each(tracks) AS j;
+             CREATE INDEX IF NOT EXISTS temp.local_cover_id ON local_cover_files(id);",
+        )
+        .ok()?;
+        db.query_row(
+            "SELECT directory, path, version FROM local_cover_files WHERE id = ?1",
+            [id],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .ok()
+    }
+
+    pub(crate) fn thumbnail(&self, version: &str) -> Option<Vec<u8>> {
+        self.db
+            .lock()
+            .query_row(
+                "SELECT jpeg FROM cover_thumbnails WHERE version = ?1",
+                [version],
+                |row| row.get(0),
+            )
+            .ok()
+    }
+
+    pub(crate) fn cache_thumbnail(&self, version: &str, jpeg: &[u8]) {
+        // At most 2048 small thumbnails. Empty blobs record local tracks without artwork.
+        if jpeg.len() > 24 * 1024 {
+            return;
+        }
+        let db = self.db.lock();
+        if db
+            .execute(
+                "INSERT OR REPLACE INTO cover_thumbnails(version, jpeg) VALUES (?1, ?2)",
+                params![version, jpeg],
+            )
+            .is_ok()
+        {
+            let _ = db.execute(
+                "DELETE FROM cover_thumbnails WHERE rowid <= last_insert_rowid() - 2048",
+                [],
+            );
+        }
+    }
+
+    pub(crate) fn clear_webdav_thumbnails(&self) {
+        let _ = self.db.lock().execute(
+            "DELETE FROM cover_thumbnails WHERE version GLOB 'dav:*'",
+            [],
+        );
     }
 
     pub fn get_close_window_option(&self) -> String {

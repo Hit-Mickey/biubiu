@@ -12,6 +12,7 @@ import {
 import clx from "classnames";
 
 import { detectPlatform } from "@/bridge/env";
+import { usePhoneDrawer } from "@/common/utils/phone-drawer";
 import IconButton from "@/components/icon-button";
 import LoadOnOpen from "@/components/load-on-open";
 import MenuItem from "@/components/menu/menu-item";
@@ -36,6 +37,7 @@ interface SideNavProps {
 }
 
 const SideNav = ({ drawer }: SideNavProps) => {
+  const drawerMotion = usePhoneDrawer("left");
   const android = (window.electron?.getPlatform?.() ?? detectPlatform()) === "android";
   const isLoggedIn = useUser(state => Boolean(state.user?.isLogin));
   const mid = useUser(state => state.user?.mid);
@@ -259,6 +261,7 @@ const SideNav = ({ drawer }: SideNavProps) => {
     <>
       {drawer ? (
         <Drawer
+          {...drawerMotion}
           placement="left"
           isOpen={drawer.isOpen}
           onClose={drawer.onClose}
