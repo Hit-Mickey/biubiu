@@ -25,7 +25,6 @@ import android.view.Gravity
 import android.view.View
 import android.view.WindowManager
 import android.view.WindowManager.LayoutParams
-import androidx.core.graphics.ColorUtils
 import kotlin.math.ceil
 import kotlin.math.min
 
@@ -131,13 +130,12 @@ internal class StatusLyricsWindow(private val service: PlaybackService) {
 private class LyricLineView(context: Context) : View(context), Runnable {
     private val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
-        strokeJoin = Paint.Join.ROUND
+        style = Paint.Style.FILL
     }
     private lateinit var track: StatusLyricTrack
     lateinit var style: StatusLyricStyle
         private set
-    private var color = Color.WHITE
-    private var outline = Color.BLACK
+    private var textInset = 0f
     private var offset = 0L
     private var rate = 1.0
     private var index = -1
@@ -153,12 +151,12 @@ private class LyricLineView(context: Context) : View(context), Runnable {
         this.style = style
         this.offset = offset
         this.rate = rate.coerceIn(0.5, 2.0)
-        color = runCatching { Color.parseColor(style.color) }.getOrDefault(Color.WHITE)
-        outline = if (ColorUtils.calculateLuminance(color) > 0.3) Color.BLACK else Color.WHITE
+        paint.color = runCatching { Color.parseColor(style.color) }.getOrDefault(Color.WHITE)
         paint.textSize = style.size * resources.displayMetrics.density
-        paint.strokeWidth = paint.textSize * 0.12f
+        // Preserve the baseline and scrolling bounds for existing overlay positions.
+        textInset = paint.textSize * 0.12f
         val metrics = paint.fontMetrics
-        lineHeight = ceil(metrics.bottom - metrics.top + 2 * paint.strokeWidth).toInt()
+        lineHeight = ceil(metrics.bottom - metrics.top + 2 * textInset).toInt()
         baseline = (lineHeight - metrics.ascent - metrics.descent) / 2f
         index = -1
         if (isAttachedToWindow) {
@@ -185,7 +183,7 @@ private class LyricLineView(context: Context) : View(context), Runnable {
             index = nextIndex
             textWidth = paint.measureText(track.lines[index])
             invalidate()
-        } else if (textWidth > width - paint.strokeWidth * 2) invalidate()
+        } else if (textWidth > width - textInset * 2) invalidate()
         // Wake at the next cue. A bounded recheck covers single-track loops and buffering.
         val remaining = track.times.getOrNull(index + 1)?.minus(position) ?: 2000L
         postDelayed(this, (remaining / rate).toLong().coerceIn(75L, 1000L))
@@ -193,24 +191,17 @@ private class LyricLineView(context: Context) : View(context), Runnable {
 
     override fun onDraw(canvas: Canvas) {
         if (index < 0) return
-        val padding = paint.strokeWidth
-        val overflow = textWidth + 2 * padding - width
-        var x = if (style.leftAlign) padding else (width - textWidth) / 2
+        val overflow = textWidth + 2 * textInset - width
+        var x = if (style.leftAlign) textInset else (width - textWidth) / 2
         if (overflow > 0) {
             val start = track.times[index]
             val end = track.times.getOrNull(index + 1) ?: (start + 7000L)
             val duration = (end - start).coerceAtLeast(1)
             val elapsed = position - start + (SystemClock.uptimeMillis() - sampledAt) * rate
             val progress = ((elapsed / duration - 0.1) / 0.8).coerceIn(0.0, 1.0)
-            x = padding - overflow * progress.toFloat()
+            x = textInset - overflow * progress.toFloat()
             if (progress < 1 && elapsed >= 0) postInvalidateDelayed(33)
         }
-        val text = track.lines[index]
-        paint.style = Paint.Style.STROKE
-        paint.color = outline
-        canvas.drawText(text, x, baseline, paint)
-        paint.style = Paint.Style.FILL
-        paint.color = color
-        canvas.drawText(text, x, baseline, paint)
+        canvas.drawText(track.lines[index], x, baseline, paint)
     }
 }
