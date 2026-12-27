@@ -11,14 +11,13 @@ import ConfirmModal from "@/components/confirm-modal";
 import Fallback from "@/components/error-fallback";
 import LoadOnOpen from "@/components/load-on-open";
 import { migrateMobileLyricsPreference } from "@/components/lyrics/bilingual-preference";
-import StatusLyricsOutput from "@/components/lyrics/status-lyrics-output";
+import StatusLyricsOutput, { useStatusLyricsControls } from "@/components/lyrics/status-lyrics-output";
 import { useTrackLyrics } from "@/components/lyrics/use-track-lyrics";
 import PlayBar from "@/layout/playbar";
 import { useDesktopLyrics } from "@/store/desktop-lyrics";
 import { useFullScreenPlayerSettings } from "@/store/full-screen-player-settings";
 import { useModalStore } from "@/store/modal";
 import { usePlayList } from "@/store/play-list";
-import { useStatusLyrics } from "@/store/status-lyrics";
 import { useUser } from "@/store/user";
 
 import Navbar from "./navbar";
@@ -55,7 +54,7 @@ function PlayerOverlays() {
   );
   const showFullScreenLyrics = useFullScreenPlayerSettings(s => s.showLyrics);
   const track = usePlayList(s => s.getPlayItem());
-  const statusLyrics = useStatusLyrics(s => android && s.enabled);
+  const statusLyrics = useStatusLyricsControls(android, fullScreen);
   const nativeLyrics = android && (track?.source === "local" || track?.source === "webdav");
   const lyrics = useTrackLyrics(track, (statusLyrics && !nativeLyrics) || (fullScreen && showFullScreenLyrics));
   useEffect(() => {

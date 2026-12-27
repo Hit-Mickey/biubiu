@@ -8,7 +8,7 @@ use serde::de::DeserializeOwned;
 use serde_json::{json, Value};
 use tauri::{
     plugin::{Builder, PluginHandle, TauriPlugin},
-    AppHandle, Manager, State, Wry,
+    AppHandle, Emitter, Manager, State, Wry,
 };
 
 use crate::{audio_engine::NativeAudioStateSnapshot, state::AppState};
@@ -105,6 +105,26 @@ extern "system" fn Java_com_hitmickey_biubiu_PhoneControls_command(
     }
 }
 
+// Run the file lyrics worker even if the WebView is suspended. The UI receives
+// the resulting value, so delayed events cannot accidentally toggle it twice.
+#[no_mangle]
+extern "system" fn Java_com_hitmickey_biubiu_PhoneControls_statusLyricsAction(
+    _env: *mut std::ffi::c_void,
+    _class: *mut std::ffi::c_void,
+    enabled: u8,
+    hide_translation: u8,
+    needs_permission: u8,
+) {
+    // None asks the foreground UI to offer permission without changing the setting.
+    let status = (needs_permission == 0).then_some(enabled != 0);
+    if let Some(enabled) = status {
+        status_lyrics::configure(enabled.then_some(hide_translation != 0));
+    }
+    if let Some(app) = APP.get() {
+        let _ = app.emit_to("main", "android://status-lyrics", status);
+    }
+}
+
 // Read the same mpv clock as the player without cloning track metadata or waking the WebView.
 #[no_mangle]
 extern "system" fn Java_com_hitmickey_biubiu_PhoneControls_positionMs(
@@ -177,7 +197,7 @@ pub fn sync_media(s: &NativeAudioStateSnapshot, mix: bool, buffering: bool) {
         json!({"playing":s.is_playing || s.is_loading, "buffering":buffering || s.is_loading,
         "title":s.title, "artist":s.artist, "mixWithOtherApps":mix,
         "album":tags.and_then(|t| t.album.as_deref()), "artworkKey":tags.map_or(0, |t| t.generation),
-        "playId":s.play_id, "timeline":s.timeline, "duration":s.duration, "position":s.current_time,
+        "playId":s.play_id, "timeline":s.timeline, "duration":s.duration,
         "rate":s.rate, "hasTrack":!s.src.is_empty()}),
         tags.map(|t| t.thumbnail.clone()).unwrap_or_default(),
     ));

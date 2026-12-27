@@ -917,8 +917,12 @@ export const usePlayList = create<State & Action>()(
             };
 
             if ("mediaSession" in navigator) {
-              navigator.mediaSession.setActionHandler("play", () => get().togglePlay());
-              navigator.mediaSession.setActionHandler("pause", () => get().togglePlay());
+              navigator.mediaSession.setActionHandler("play", () => {
+                if (audio.paused) void get().togglePlay();
+              });
+              navigator.mediaSession.setActionHandler("pause", () => {
+                if (!audio.paused) audio.pause();
+              });
               navigator.mediaSession.setActionHandler("previoustrack", () => get().prev());
               navigator.mediaSession.setActionHandler("nexttrack", () => {
                 if (get().list.length > 1) {
@@ -926,16 +930,13 @@ export const usePlayList = create<State & Action>()(
                 }
               });
               navigator.mediaSession.setActionHandler("seekto", details => {
-                if (details.seekTime != null) get().seek(Math.round(details.seekTime * 100) / 100);
-                updatePositionState();
+                if (details.seekTime != null) get().seek(details.seekTime);
               });
               navigator.mediaSession.setActionHandler("seekbackward", details => {
-                const offset = details?.seekOffset || 10;
-                get().seek(Math.round((getPlaybackPosition() - offset) * 100) / 100);
+                get().seek(getPlaybackPosition() - (details.seekOffset ?? 10));
               });
               navigator.mediaSession.setActionHandler("seekforward", details => {
-                const offset = details?.seekOffset || 10;
-                get().seek(Math.round((getPlaybackPosition() + offset) * 100) / 100);
+                get().seek(getPlaybackPosition() + (details.seekOffset ?? 10));
               });
             }
 
@@ -1005,12 +1006,14 @@ export const usePlayList = create<State & Action>()(
           });
         },
         seek: s => {
-          usePlayProgress.getState().setCurrentTime(s);
+          if (!Number.isFinite(s)) return;
+          const duration = audio.src && audio.duration > 0 ? audio.duration : get().duration;
+          const position = Math.max(0, duration && duration > 0 ? Math.min(s, duration) : s);
+          usePlayProgress.getState().setCurrentTime(position);
           if (audio.src) {
-            audio.currentTime = s;
-          } else {
-            updatePositionState();
+            audio.currentTime = position;
           }
+          updatePositionState();
         },
         togglePlay: async () => {
           pausedForSleep = false;

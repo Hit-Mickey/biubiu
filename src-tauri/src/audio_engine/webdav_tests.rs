@@ -28,6 +28,44 @@ fn webdav_engine(root: &std::path::Path, url: &str, size: usize) -> Arc<AudioEng
     AudioEngineHandle::new(http, dav, db)
 }
 
+#[test]
+fn system_seeks_keep_the_paused_session_until_stop() {
+    use souvlaki::{MediaControlEvent as Event, MediaPosition, SeekDirection::*};
+    let root = tempfile::tempdir().unwrap();
+    let engine = webdav_engine(root.path(), "http://127.0.0.1/", 1);
+    let (tx, rx) = mpsc::channel();
+    *engine.smtc_tx.lock() = Some(tx);
+    *engine.current_src.write() = "file:///test.flac".into();
+    engine.core.duration_ms.store(90_000, Ordering::SeqCst);
+    engine.handle_media_event(Event::Pause);
+    let paused_at = |expected: f64| {
+        assert!(matches!(rx.try_recv().unwrap(),
+            SmtcUpdate::Playback { is_playing: false, position_secs }
+                if position_secs == expected));
+    };
+    paused_at(0.0);
+    engine.handle_media_event(Event::SetPosition(MediaPosition(Duration::from_millis(
+        45_250,
+    ))));
+    paused_at(45.25);
+    engine.handle_media_event(Event::SeekBy(Backward, Duration::from_millis(2_500)));
+    paused_at(42.75);
+    engine.handle_media_event(Event::Seek(Forward));
+    paused_at(52.75);
+    engine.handle_media_event(Event::SeekBy(Forward, Duration::from_secs(50)));
+    paused_at(90.0);
+    engine.handle_media_event(Event::SeekBy(Backward, Duration::from_secs(100)));
+    paused_at(0.0);
+    engine.seek_source(8.0, Some("file:///stale.flac"));
+    engine.seek(f64::NAN);
+    assert!(rx.try_recv().is_err());
+    engine.stop();
+    assert!(matches!(rx.try_recv(), Ok(SmtcUpdate::Stopped)));
+    engine.handle_media_event(Event::Seek(Forward));
+    assert!(rx.try_recv().is_err());
+    assert_eq!(engine.core.seek_target_ms.load(Ordering::SeqCst), u64::MAX);
+}
+
 fn tagged_flac() -> Vec<u8> {
     let mut data = b"fLaC\x00\x00\x00\x22".to_vec();
     data.extend([0; 34]);

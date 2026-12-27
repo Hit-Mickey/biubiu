@@ -475,21 +475,7 @@ impl AudioEngineHandle {
                     return;
                 };
                 let eng_evt = engine.clone();
-                let _ = controls.attach(move |event: souvlaki::MediaControlEvent| match event {
-                    souvlaki::MediaControlEvent::Play
-                        if !eng_evt.core.is_playing.load(Ordering::Relaxed) =>
-                    {
-                        eng_evt.dispatch_control("toggle")
-                    }
-                    souvlaki::MediaControlEvent::Pause => eng_evt.pause(),
-                    souvlaki::MediaControlEvent::Toggle => eng_evt.dispatch_control("toggle"),
-                    souvlaki::MediaControlEvent::Next => eng_evt.dispatch_control("next"),
-                    souvlaki::MediaControlEvent::Previous => eng_evt.dispatch_control("prev"),
-                    souvlaki::MediaControlEvent::SetPosition(pos) => {
-                        eng_evt.seek(pos.0.as_secs_f64());
-                    }
-                    _ => {}
-                });
+                let _ = controls.attach(move |event| eng_evt.handle_media_event(event));
 
                 while let Ok(msg) = rx.recv() {
                     match msg {
@@ -531,6 +517,30 @@ impl AudioEngineHandle {
                 }
             })
             .ok();
+    }
+
+    #[cfg(desktop)]
+    fn handle_media_event(self: &Arc<Self>, event: souvlaki::MediaControlEvent) {
+        use souvlaki::{MediaControlEvent as Event, SeekDirection};
+        let relative = |direction, seconds: f64| {
+            self.seek_by(match direction {
+                SeekDirection::Forward => seconds,
+                SeekDirection::Backward => -seconds,
+            });
+        };
+        match event {
+            Event::Play if !self.core.is_playing.load(Ordering::Relaxed) => {
+                self.dispatch_control("toggle")
+            }
+            Event::Pause => self.pause(),
+            Event::Toggle => self.dispatch_control("toggle"),
+            Event::Next => self.dispatch_control("next"),
+            Event::Previous => self.dispatch_control("prev"),
+            Event::SetPosition(pos) => self.seek(pos.0.as_secs_f64()),
+            Event::SeekBy(direction, delta) => relative(direction, delta.as_secs_f64()),
+            Event::Seek(direction) => relative(direction, 10.0),
+            _ => {}
+        }
     }
 
     pub fn get_state(&self) -> NativeAudioStateSnapshot {
@@ -680,10 +690,17 @@ impl AudioEngineHandle {
         }
         #[cfg(desktop)]
         if let Some(tx) = self.smtc_tx.lock().as_ref() {
-            let _ = tx.send(SmtcUpdate::Playback {
-                is_playing: snap.is_playing && !buffering,
-                position_secs: snap.current_time,
-            });
+            // A decoder handoff can briefly have no source. Only an empty,
+            // idle player should remove the OS playback timeline.
+            let update = if snap.src.is_empty() && !snap.is_loading && !snap.is_playing {
+                SmtcUpdate::Stopped
+            } else {
+                SmtcUpdate::Playback {
+                    is_playing: snap.is_playing && !buffering,
+                    position_secs: snap.current_time,
+                }
+            };
+            let _ = tx.send(update);
         }
     }
 
@@ -893,10 +910,6 @@ impl AudioEngineHandle {
             self.finish_play_report();
             self.reset_decoder(false);
         }
-        #[cfg(desktop)]
-        if let Some(tx) = self.smtc_tx.lock().as_ref() {
-            let _ = tx.send(SmtcUpdate::Stopped);
-        }
         self.emit_state();
     }
 
@@ -924,18 +937,37 @@ impl AudioEngineHandle {
     }
 
     pub fn seek_source(&self, position_secs: f64, src: Option<&str>) {
+        self.apply_seek(src, |_| position_secs);
+    }
+
+    #[cfg(desktop)]
+    fn seek_by(&self, offset_secs: f64) {
+        self.apply_seek(None, |current| current + offset_secs);
+    }
+
+    fn apply_seek(&self, src: Option<&str>, target: impl FnOnce(f64) -> f64) {
         {
             let _active = self.core.active.lock();
-            if src.is_some_and(|s| s != *self.current_src.read()) {
+            let current = self.current_src.read();
+            if current.is_empty() || src.is_some_and(|s| s != *current) {
                 return;
             }
-            let clamped_ms = millis(position_secs);
+            let position = target(self.core.current_secs());
+            if !position.is_finite() {
+                return;
+            }
+            let duration = self.core.duration_ms.load(Ordering::Relaxed);
+            let clamped_ms = if duration > 0 {
+                millis(position).min(duration)
+            } else {
+                millis(position)
+            };
             self.core.timeline.fetch_add(1, Ordering::SeqCst);
             self.core.position_ms.store(clamped_ms, Ordering::SeqCst);
             self.core.seek_target_ms.store(clamped_ms, Ordering::SeqCst);
         }
-        self.save_progress();
         self.emit_state();
+        self.save_progress();
     }
 
     pub fn play(self: &Arc<Self>, req: PlayRequest) -> Result<NativeAudioStateSnapshot, String> {

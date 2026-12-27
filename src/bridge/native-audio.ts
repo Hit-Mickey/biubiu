@@ -138,7 +138,10 @@ export class NativeAudioAdapter {
     const unState = await listen<NativeAudioStateSnapshot>("audio://state", event => {
       const snap = event.payload;
       if (!snap?.src || snap.isLoading || snap.src !== this._src || snap.timeline < this._timeline) return;
-      if (this._timeline !== snap.timeline || !snap.isPlaying) this._buffering = false;
+      const timelineChanged = this._timeline !== snap.timeline;
+      const externalSeek =
+        timelineChanged && this._backendSrc === snap.src && !this._seeking && this._pendingSeek === null;
+      if (timelineChanged || !snap.isPlaying) this._buffering = false;
       this._timeline = snap.timeline;
       this._backendSrc = snap.src;
 
@@ -173,6 +176,9 @@ export class NativeAudioAdapter {
         }
       }
 
+      // OS seeks do not run the currentTime setter. Publish their position
+      // even when the session stays paused and there are no progress ticks.
+      if (externalSeek) this.emit("seeked");
       this.emit("timeupdate");
     });
 

@@ -1,18 +1,21 @@
 import { act } from "react";
 import { createRoot } from "react-dom/client";
 
+import { addToast } from "@heroui/react";
 import { invoke } from "@tauri-apps/api/core";
+import { listen, type EventCallback } from "@tauri-apps/api/event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { TrackLyrics } from "@/components/lyrics/use-track-lyrics";
 
-import StatusLyricsOutput from "@/components/lyrics/status-lyrics-output";
+import StatusLyricsOutput, { useStatusLyricsControls } from "@/components/lyrics/status-lyrics-output";
 import { statusLyricsSheet } from "@/components/lyrics/status-lyrics-sheet";
 import { parseLyrics } from "@/components/lyrics/timeline";
 import { defaultStatusStyle, useStatusLyrics } from "@/store/status-lyrics";
 
 vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn() }));
-vi.mock("@heroui/react", () => ({ addToast: vi.fn() }));
+vi.mock("@tauri-apps/api/event", () => ({ listen: vi.fn() }));
+vi.mock("@heroui/react", () => ({ addToast: vi.fn(), Button: "button", closeToast: vi.fn() }));
 
 const api = vi.mocked(invoke);
 const payloads = () =>
@@ -44,6 +47,62 @@ describe("Android status lyrics", () => {
     vi.useRealTimers();
     vi.unstubAllGlobals();
     localStorage.clear();
+  });
+
+  async function mountCardControls() {
+    vi.stubGlobal("__TAURI_INTERNALS__", {});
+    const unlisten = vi.fn();
+    vi.mocked(listen).mockResolvedValueOnce(unlisten);
+    function Controls() {
+      return useStatusLyricsControls(true, true) ? "on" : "off";
+    }
+    const container = document.createElement("div");
+    const root = createRoot(container);
+    await act(async () => root.render(<Controls />));
+    const [event, listener] = vi.mocked(listen).mock.calls[0];
+    expect(event).toBe("android://status-lyrics");
+    const receive = (payload: boolean | null) => (listener as EventCallback<boolean | null>)({ event, id: 1, payload });
+    return { root, container, receive, unlisten };
+  }
+
+  it("accepts media card changes while disabled and persists the explicit state without asking for permission", async () => {
+    useStatusLyrics.getState().update({ horizontal: 24, hideTranslation: true });
+    const { root, container, receive, unlisten } = await mountCardControls();
+    expect(container.textContent).toBe("off");
+    expect(payloads()).toEqual([
+      { kind: "preferences", style: { ...defaultStatusStyle, horizontal: 24, hideTranslation: true }, inPlayer: true },
+    ]);
+    await act(async () => {
+      receive(true);
+      receive(true);
+    });
+    expect(container.textContent).toBe("on");
+    expect(JSON.parse(localStorage.getItem("android-status-lyrics")!)).toMatchObject({ state: { enabled: true } });
+    await act(async () => receive(false));
+    expect(container.textContent).toBe("off");
+    expect(api.mock.calls.every(([name]) => name === "android_status_lyrics")).toBe(true);
+    await act(async () => root.unmount());
+    expect(unlisten).toHaveBeenCalledTimes(1);
+  });
+
+  it("offers overlay permission once on foreground return and only opens settings on request", async () => {
+    const { root, receive } = await mountCardControls();
+    const hidden = vi.spyOn(document, "hidden", "get").mockReturnValue(true);
+    receive(null);
+    receive(null);
+    expect(addToast).not.toHaveBeenCalled();
+    hidden.mockReturnValue(false);
+    document.dispatchEvent(new Event("visibilitychange"));
+    document.dispatchEvent(new Event("visibilitychange"));
+    hidden.mockRestore();
+    expect(addToast).toHaveBeenCalledTimes(1);
+    const [{ title, endContent }] = vi.mocked(addToast).mock.calls[0];
+    expect(title).toBe("歌词需要悬浮窗权限");
+    expect(api.mock.calls.every(([name]) => name === "android_status_lyrics")).toBe(true);
+    const button = endContent as React.ReactElement<{ onPress: () => void }>;
+    await act(async () => button.props.onPress());
+    expect(api).toHaveBeenCalledWith("android_status_lyrics_permission", { request: true });
+    await act(async () => root.unmount());
   });
 
   it("only requests permission on manual enable and keeps the feature off on refusal", async () => {

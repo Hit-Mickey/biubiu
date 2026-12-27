@@ -1,8 +1,10 @@
-import { useEffect, useRef } from "react";
+import { createElement, useEffect, useRef } from "react";
 
-import { addToast } from "@heroui/react";
+import { addToast, Button, closeToast } from "@heroui/react";
 import { invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
 
+import { isTauriRuntime } from "@/bridge/env";
 import { useStatusLyrics } from "@/store/status-lyrics";
 
 import type { TrackLyrics } from "./use-track-lyrics";
@@ -10,7 +12,7 @@ import type { TrackLyrics } from "./use-track-lyrics";
 import { statusLyricsSheet } from "./status-lyrics-sheet";
 
 type Update =
-  | { kind: "style"; style: ReturnType<typeof useStatusLyrics.getState>["style"]; inPlayer: boolean }
+  | { kind: "style" | "preferences"; style: ReturnType<typeof useStatusLyrics.getState>["style"]; inPlayer: boolean }
   | { kind: "track"; id?: string; rows: ReturnType<typeof statusLyricsSheet> }
   | { kind: "offset"; offset: number; id?: string }
   | { kind: "disable" };
@@ -48,6 +50,53 @@ async function flush(attempt = 0) {
   } finally {
     sending = false;
   }
+}
+
+// The media card can turn lyrics on while the output component is unmounted.
+export function useStatusLyricsControls(android: boolean, inPlayer: boolean) {
+  const enabled = useStatusLyrics(s => android && s.enabled);
+  useEffect(() => {
+    if (!android || !isTauriRuntime()) return;
+    // Android can suppress background toasts. Offer the permission action when
+    // the user returns, without opening Settings over another app or the lock screen.
+    const offerOnReturn = () => {
+      if (document.hidden) return;
+      document.removeEventListener("visibilitychange", offerOnReturn);
+      const { enabled, requesting, toggle } = useStatusLyrics.getState();
+      if (enabled || requesting) return;
+      const key = addToast({
+        title: "歌词需要悬浮窗权限",
+        color: "warning",
+        timeout: 10000,
+        endContent: createElement(Button, {
+          color: "primary",
+          size: "sm",
+          children: "去授权",
+          onPress: () => {
+            if (key) closeToast(key);
+            void toggle(true);
+          },
+        }),
+      });
+    };
+    const listener = listen<boolean | null>("android://status-lyrics", ({ payload }) => {
+      document.removeEventListener("visibilitychange", offerOnReturn);
+      if (payload !== null) useStatusLyrics.setState({ enabled: payload });
+      else if (document.hidden) document.addEventListener("visibilitychange", offerOnReturn);
+      else offerOnReturn();
+    });
+    return () => {
+      document.removeEventListener("visibilitychange", offerOnReturn);
+      void listener.then(unlisten => unlisten());
+    };
+  }, [android]);
+
+  useEffect(() => {
+    if (!android || enabled || !isTauriRuntime()) return;
+    // Seed the saved style for a background enable without loading any lyrics.
+    send({ kind: "preferences", style: useStatusLyrics.getState().style, inPlayer });
+  }, [android, enabled, inPlayer]);
+  return enabled;
 }
 
 export default function StatusLyricsOutput({

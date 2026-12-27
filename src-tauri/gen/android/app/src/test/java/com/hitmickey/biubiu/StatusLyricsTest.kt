@@ -60,6 +60,23 @@ class StatusLyricsTest {
         assertNull(state.visibleTrack("A", true))
     }
 
+    @Test fun disablingFromTheCardReleasesCuesWithoutResettingPreferences() {
+        val state = StatusLyricsState()
+        val style = StatusLyricStyle(width = 240, leftAlign = true)
+        state.style = style
+        state.hideTranslation = true
+        state.enabled = true
+        state.offset = 100L
+        state.track = track
+        state.enabled = false
+        assertNull(state.track)
+        assertEquals(0L, state.offset)
+        state.enabled = true
+        assertNull(state.visibleTrack("A", true))
+        assertEquals(style, state.style)
+        assertEquals(true, state.hideTranslation)
+    }
+
     @Test fun constrainsOverlayToTheScreenOnRotation() {
         val style = StatusLyricStyle(width = 200)
         assertEquals(600, style.widthPx(1080, 3f))

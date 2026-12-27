@@ -150,6 +150,39 @@ it("keeps WebDAV switches lightweight when the same metadata has missing optiona
   expect(usePlayList.getState().list[0]).toMatchObject(fileTags);
 });
 
+it("publishes a paused system seek without starting playback or sending a second seek", async () => {
+  const snap = { ...state(1, 12), src: "file:///a.flac", playId: "a", isPlaying: false, queueReady: true };
+  const store = await localQueue(snap);
+  const position = vi.spyOn(navigator.mediaSession, "setPositionState");
+  const { usePlayProgress } = await import("@/store/play-progress");
+  send("state", { ...snap, timeline: 2, currentTime: 75.25 });
+  send("progress", state(1, 13));
+  expect(store.getState().getAudio().paused).toBe(true);
+  expect(usePlayProgress.getState().currentTime).toBe(75.25);
+  expect(position).toHaveBeenLastCalledWith({ duration: 120, position: 75.25, playbackRate: 1 });
+  expect(invoke.mock.calls.some(([cmd]) => cmd === "audio_play" || cmd === "audio_seek")).toBe(false);
+});
+
+it("bounds system media actions and ignores duplicate pause requests", async () => {
+  const actions = vi.spyOn(navigator.mediaSession, "setActionHandler");
+  const store = await localQueue({ ...state(1, 12), src: "file:///a.flac", playId: "a", isPlaying: false });
+  const action = (name: MediaSessionAction, details = {}) => {
+    const handler = actions.mock.calls.find(([key]) => key === name)?.[1];
+    if (!handler) throw new Error("Missing media handler " + name);
+    handler({ action: name, ...details });
+  };
+  action("pause");
+  action("seekto", { seekTime: 14.125 });
+  expect(store.getState().getAudio().currentTime).toBe(14.125);
+  action("seekbackward", { seekOffset: 30 });
+  expect(store.getState().getAudio().currentTime).toBe(0);
+  action("seekforward", { seekOffset: 180 });
+  expect(store.getState().getAudio().currentTime).toBe(120);
+  await Promise.resolve();
+  expect(invoke.mock.calls.some(([cmd]) => cmd === "audio_play")).toBe(false);
+  expect(store.getState().getAudio().paused).toBe(true);
+});
+
 it("applies local tags after automatic handoff without replaying, resending the queue or taking late artwork", async () => {
   const snap = { ...state(1, 30), src: "file:///a.flac", playId: "a", queueReady: true };
   const store = await localQueue(snap);

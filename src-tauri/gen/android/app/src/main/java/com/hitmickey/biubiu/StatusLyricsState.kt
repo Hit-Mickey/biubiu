@@ -34,6 +34,13 @@ internal class StatusLyricsState {
     var appVisible = false
     var inPlayer = false
     var enabled = false
+        set(value) {
+            field = value
+            if (!value) {
+                track = null
+                offset = 0L
+            }
+        }
     var hideTranslation = false
     var style = StatusLyricStyle()
     var track: StatusLyricTrack? = null
@@ -45,8 +52,8 @@ internal class StatusLyricsState {
     }
 
     fun update(args: JSONObject) {
-        when (args.getString("kind")) {
-            "style" -> {
+        when (val kind = args.getString("kind")) {
+            "style", "preferences" -> {
                 val data = args.getJSONObject("style")
                 hideTranslation = data.optBoolean("hideTranslation")
                 style = StatusLyricStyle(
@@ -59,7 +66,7 @@ internal class StatusLyricsState {
                     hideInPlayer = data.getBoolean("hideInPlayer"),
                 )
                 inPlayer = args.getBoolean("inPlayer")
-                enabled = true
+                if (kind == "style") enabled = true
             }
             "track" -> {
                 val id = args.optString("id")
@@ -71,11 +78,7 @@ internal class StatusLyricsState {
                 )
             }
             "offset" -> offset = args.getLong("offset")
-            "disable" -> {
-                track = null
-                offset = 0
-                enabled = false
-            }
+            "disable" -> enabled = false
         }
     }
 }
