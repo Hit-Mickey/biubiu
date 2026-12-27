@@ -11,12 +11,14 @@ import ConfirmModal from "@/components/confirm-modal";
 import Fallback from "@/components/error-fallback";
 import LoadOnOpen from "@/components/load-on-open";
 import { migrateMobileLyricsPreference } from "@/components/lyrics/bilingual-preference";
+import StatusLyricsOutput from "@/components/lyrics/status-lyrics-output";
 import { useTrackLyrics } from "@/components/lyrics/use-track-lyrics";
 import PlayBar from "@/layout/playbar";
 import { useDesktopLyrics } from "@/store/desktop-lyrics";
 import { useFullScreenPlayerSettings } from "@/store/full-screen-player-settings";
 import { useModalStore } from "@/store/modal";
 import { usePlayList } from "@/store/play-list";
+import { useStatusLyrics } from "@/store/status-lyrics";
 import { useUser } from "@/store/user";
 
 import Navbar from "./navbar";
@@ -53,7 +55,8 @@ function PlayerOverlays() {
   );
   const showFullScreenLyrics = useFullScreenPlayerSettings(s => s.showLyrics);
   const track = usePlayList(s => s.getPlayItem());
-  const lyrics = useTrackLyrics(track, fullScreen && showFullScreenLyrics);
+  const statusLyrics = useStatusLyrics(s => android && s.enabled);
+  const lyrics = useTrackLyrics(track, statusLyrics || (fullScreen && showFullScreenLyrics));
   useEffect(() => {
     if (!android) return window.electron.onDesktopLyricsState(useDesktopLyrics.setState);
     void migrateMobileLyricsPreference().catch(error => log.warn("[lyrics] 读取双语歌词设置失败", error));
@@ -61,6 +64,7 @@ function PlayerOverlays() {
 
   return (
     <>
+      {statusLyrics && <StatusLyricsOutput id={track?.id} lyrics={lyrics} inPlayer={fullScreen} />}
       <LoadOnOpen isOpen={favorites} unmountAfterMs={0}>
         <FavoritesSelectModal key={favoritesId} />
       </LoadOnOpen>

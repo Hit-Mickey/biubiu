@@ -64,8 +64,14 @@ export function useTrackLyrics(item: PlayData | undefined, visible = true) {
   const getSheet = useMemo(() => {
     // Parse on the first display, after the opening animation if only the full-screen player is open.
     let sheet: ReturnType<typeof parseLyrics> | undefined;
-    return () =>
-      (sheet ??= subtitles ? { ...emptySheet, lines: subtitles } : parseLyrics({ lyrics, tLyrics, romaLyrics }));
+    return (includeWords = true) => {
+      if (sheet) return sheet;
+      if (subtitles) return (sheet = { ...emptySheet, lines: subtitles });
+      const parsed = parseLyrics({ lyrics, tLyrics, romaLyrics }, { includeWords });
+      // The status overlay keeps its own compact cues. Cache word timings only for the full player.
+      if (includeWords) sheet = parsed;
+      return parsed;
+    };
   }, [lyrics, tLyrics, romaLyrics, subtitles]);
 
   const preview = (patch: Pick<MusicLyrics, "offset" | "fontSize">) => {

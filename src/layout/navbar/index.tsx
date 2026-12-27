@@ -1,5 +1,5 @@
 import React, { useState } from "react";
-import { useLocation } from "react-router";
+import { useLocation, useNavigate } from "react-router";
 
 import { RiArrowLeftLine, RiMenuLine, RiSearchLine } from "@remixicon/react";
 import clx from "classnames";
@@ -34,11 +34,26 @@ const pageNames: Record<string, string> = {
 const LayoutNavbar = ({ phone, searching, onPanelChange }: Props) => {
   const user = useUser(s => s.user);
   const { pathname } = useLocation();
+  const navigate = useNavigate();
   const [isSearchFocused, setIsSearchFocused] = useState(false);
   const [isUserDropdownOpen, setIsUserDropdownOpen] = useState(false);
 
   const isNoDrag = isSearchFocused || isUserDropdownOpen;
 
+  if (platform === "android" && pathname === "/settings/status-lyrics") {
+    return (
+      <header className="flex h-full items-center gap-2 px-2">
+        <IconButton
+          className="size-11"
+          aria-label="返回"
+          onPress={() => (window.history.state?.idx > 0 ? navigate(-1) : navigate("/settings", { replace: true }))}
+        >
+          <RiArrowLeftLine size={22} />
+        </IconButton>
+        <h1 className="text-lg font-semibold">悬浮窗状态栏歌词</h1>
+      </header>
+    );
+  }
   if (phone) {
     if (searching) {
       return (

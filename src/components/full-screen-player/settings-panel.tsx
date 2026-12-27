@@ -7,6 +7,7 @@ import { useShallow } from "zustand/shallow";
 import { isHex } from "@/common/utils/color";
 import ColorPicker from "@/components/color-picker";
 import BilingualLyricsSwitch from "@/components/lyrics/bilingual-switch";
+import { StatusLyricsLink } from "@/components/lyrics/status-lyrics-controls";
 import { useFullScreenPlayerSettings } from "@/store/full-screen-player-settings";
 import { usePlayList } from "@/store/play-list";
 
@@ -151,6 +152,7 @@ const FullScreenPlayerSettingsPanel = ({ isUiVisible = true }: { isUiVisible?: b
         </div>
       )}
       {values?.showLyrics && <BilingualLyricsSwitch />}
+      {window.electron.getPlatform() === "android" && <StatusLyricsLink player />}
 
       <div className="flex items-center justify-between">
         <div className="text-medium mr-6">显示频谱图</div>

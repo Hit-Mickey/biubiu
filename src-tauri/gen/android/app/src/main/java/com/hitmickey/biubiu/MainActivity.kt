@@ -16,6 +16,14 @@ class MainActivity : TauriActivity() {
             insets
         }
     }
-    override fun onStart() { super.onStart(); PhoneControls.command(0,1) }
-    override fun onStop() { PhoneControls.command(0,0); super.onStop() }
+    override fun onStart() {
+        super.onStart()
+        PhoneControls.command(0,1)
+        PlaybackService.setAppVisible(true)
+    }
+    override fun onStop() {
+        PlaybackService.setAppVisible(false)
+        PhoneControls.command(0,0)
+        super.onStop()
+    }
 }

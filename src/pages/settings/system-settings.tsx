@@ -28,6 +28,7 @@ import {
 
 import { useDirectoryPath } from "@/common/hooks/use-directory-labels";
 import FontSelect from "@/components/font-select";
+import { StatusLyricsLink } from "@/components/lyrics/status-lyrics-controls";
 import UpdateCheckButton from "@/components/update-check-button";
 import { formatAppVersion } from "@shared/app";
 import { lyricSearchSources } from "@shared/settings/lyric-search-sources";
@@ -325,6 +326,7 @@ export const SystemSettingsTab = ({
           />
         </div>
       </div>
+      {window.electron.getPlatform() === "android" && <StatusLyricsLink />}
       {window.electron.getPlatform() === "android" && (
         <div className="settings-row flex w-full min-w-0 items-center justify-between">
           <div className="settings-row-label mr-6 min-w-0 space-y-1">

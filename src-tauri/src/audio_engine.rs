@@ -304,6 +304,11 @@ enum SmtcUpdate {
 }
 
 impl AudioEngineHandle {
+    #[cfg(target_os = "android")]
+    pub(crate) fn position_ms(&self) -> u64 {
+        self.core.position_ms.load(Ordering::Relaxed)
+    }
+
     pub fn new(
         http: Arc<BiliHttpClient>,
         webdav: Arc<WebDavManager>,

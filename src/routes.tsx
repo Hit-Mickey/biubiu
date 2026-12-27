@@ -16,6 +16,7 @@ const DesktopPlaylistsPage = lazy(() => import("./pages/desktop-playlists"));
 const RemoteMusicPage = lazy(() => import("./pages/remote-music"));
 const Search = lazy(() => import("./pages/search"));
 const Settings = lazy(() => import("./pages/settings"));
+const StatusLyricsSettings = lazy(() => import("./pages/settings/status-lyrics"));
 const UserProfile = lazy(() => import("./pages/user-profile"));
 const Folder = lazy(() => import("./pages/video-collection"));
 
@@ -52,6 +53,9 @@ const routes: RouteObject[] = [
         path: "settings",
         element: <Settings />,
       },
+      ...(window.electron.getPlatform() === "android"
+        ? [{ path: "settings/status-lyrics", element: <StatusLyricsSettings /> }]
+        : []),
       {
         path: "download-list",
         element: <DownloadList />,

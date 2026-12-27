@@ -98,6 +98,27 @@ extern "system" fn Java_com_hitmickey_biubiu_PhoneControls_command(
     }
 }
 
+// Read the same mpv clock as the player without cloning track metadata or waking the WebView.
+#[no_mangle]
+extern "system" fn Java_com_hitmickey_biubiu_PhoneControls_positionMs(
+    _env: *mut std::ffi::c_void,
+    _class: *mut std::ffi::c_void,
+) -> i64 {
+    APP.get()
+        .and_then(|app| app.try_state::<Arc<AppState>>())
+        .map_or(0, |state| state.audio.position_ms() as i64)
+}
+
+#[tauri::command]
+pub async fn android_status_lyrics_permission(request: bool) -> Result<bool, String> {
+    call("statusLyricsPermission", json!({ "request": request })).await
+}
+
+#[tauri::command]
+pub async fn android_status_lyrics(payload: Value) -> Result<(), String> {
+    call("statusLyrics", payload).await
+}
+
 pub fn sync_media(s: &NativeAudioStateSnapshot, mix: bool) {
     // MediaSession updates are complete snapshots. Keep only the latest while
     // Android's UI thread is busy. User controls still go directly to the engine.
@@ -115,7 +136,7 @@ pub fn sync_media(s: &NativeAudioStateSnapshot, mix: bool) {
         tx
     });
     let _ = events.send(json!({"playing":s.is_playing, "title":s.title, "artist":s.artist, "mixWithOtherApps":mix,
-        "duration":s.duration, "position":s.current_time, "rate":s.rate, "hasTrack":!s.src.is_empty()}));
+        "playId":s.play_id, "duration":s.duration, "position":s.current_time, "rate":s.rate, "hasTrack":!s.src.is_empty()}));
 }
 
 pub fn secret(operation: &str, value: &str) -> Result<String, String> {

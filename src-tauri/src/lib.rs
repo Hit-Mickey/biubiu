@@ -73,6 +73,10 @@ pub fn run() {
             #[cfg(target_os = "android")]
             android::android_system_bars,
             #[cfg(target_os = "android")]
+            android::android_status_lyrics_permission,
+            #[cfg(target_os = "android")]
+            android::android_status_lyrics,
+            #[cfg(target_os = "android")]
             android::android_export_file,
             commands::store_get,
             commands::store_set,

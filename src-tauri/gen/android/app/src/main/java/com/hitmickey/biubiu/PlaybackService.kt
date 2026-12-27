@@ -2,15 +2,18 @@ package com.hitmickey.biubiu
 
 import android.app.*
 import android.content.*
+import android.content.res.Configuration
 import android.graphics.drawable.Icon
 import android.media.*
 import android.media.session.MediaSession
 import android.media.session.PlaybackState
 import android.os.*
+import android.util.Log
 import org.json.JSONObject
 
 internal object PhoneControls {
     @JvmStatic external fun command(action: Int, value: Long)
+    @JvmStatic external fun positionMs(): Long
 }
 
 /** Android is a media controller. Rust owns playback, queue progression and saved position. */
@@ -20,6 +23,15 @@ class PlaybackService : Service() {
         private const val ID = 12
         private var current: PlaybackService? = null
         private var snapshot = JSONObject()
+        private val lyrics = StatusLyricsState()
+        fun updateLyrics(args: JSONObject) {
+            lyrics.update(args)
+            current?.syncLyrics()
+        }
+        fun setAppVisible(visible: Boolean) {
+            lyrics.appVisible = visible
+            current?.syncLyrics()
+        }
         fun update(context: Context, state: JSONObject) {
             snapshot = state
             if (current != null) current!!.sync()
@@ -36,6 +48,30 @@ class PlaybackService : Service() {
         "${ContentResolver.SCHEME_ANDROID_RESOURCE}://$packageName/${R.drawable.media_artwork}"
     }
     private var focused = false
+    private var lyricWindow: StatusLyricsWindow? = null
+
+    private fun syncLyrics() {
+        val track = lyrics.visibleTrack(snapshot.optString("playId"), snapshot.optBoolean("playing"))
+        if (track == null) {
+            lyricWindow?.close()
+            lyricWindow = null
+            return
+        }
+        try {
+            val window = lyricWindow ?: StatusLyricsWindow(this).also { lyricWindow = it }
+            window.sync(track, lyrics.style, lyrics.offset, snapshot.optDouble("rate", 1.0))
+        } catch (e: RuntimeException) {
+            // A missing display or an OEM overlay restriction must not stop audio playback.
+            lyricWindow?.close()
+            lyricWindow = null
+            Log.w("BiuBiu", "Unable to display status lyrics", e)
+        }
+    }
+
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        syncLyrics()
+    }
     private val becomingNoisy = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) { PhoneControls.command(2, 0) }
     }
@@ -103,6 +139,7 @@ class PlaybackService : Service() {
             .addAction(action(3, android.R.drawable.ic_media_next, "下一首"))
             .setStyle(Notification.MediaStyle().setMediaSession(session.sessionToken).setShowActionsInCompactView(0,1,2)).build()
         startForeground(ID, notification)
+        syncLyrics()
         if (playing) {
             if (!wake.isHeld) wake.acquire()
             if (snapshot.optBoolean("mixWithOtherApps", true)) {
@@ -128,6 +165,8 @@ class PlaybackService : Service() {
     override fun onBind(intent: Intent?) = null
     override fun onDestroy() {
         current = null
+        lyricWindow?.close()
+        lyricWindow = null
         unregisterReceiver(becomingNoisy)
         if (focused) audio.abandonAudioFocusRequest(focus)
         if (wake.isHeld) wake.release()

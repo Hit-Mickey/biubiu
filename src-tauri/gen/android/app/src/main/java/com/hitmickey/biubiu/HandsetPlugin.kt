@@ -5,6 +5,7 @@ import android.content.Intent
 import android.graphics.Color
 import android.net.Uri
 import android.provider.DocumentsContract
+import android.provider.Settings
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
 import android.util.Base64
@@ -126,6 +127,26 @@ class HandsetPlugin(private val host: Activity) : Plugin(host) {
         }
     }
 
+    @Command fun statusLyricsPermission(invoke: Invoke) = host.runOnUiThread {
+        val granted = Settings.canDrawOverlays(host)
+        if (granted || !invoke.getArgs().optBoolean("request")) {
+            invoke.resolveObject(granted)
+            return@runOnUiThread
+        }
+        val intent = Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:${host.packageName}"))
+        try {
+            startActivityForResult(invoke, intent, "overlayPermissionResult")
+        } catch (e: Exception) {
+            invoke.reject("请在系统设置中允许 BiuBiu 显示在其他应用上层")
+        }
+    }
+
+    @ActivityCallback fun overlayPermissionResult(invoke: Invoke, response: ActivityResult) {
+        // The settings activity may return RESULT_CANCELED even when access was granted.
+        host.window.decorView.postDelayed({ invoke.resolveObject(Settings.canDrawOverlays(host)) }, 200)
+    }
+
+    @Command fun statusLyrics(i: Invoke) = ui(i) { PlaybackService.updateLyrics(i.getArgs()) }
     @Command fun syncMedia(i: Invoke) = ui(i) { PlaybackService.update(host, i.getArgs()) }
     override fun onDestroy(activity: AppCompatActivity) { io.shutdown(); super.onDestroy(activity) }
 }
