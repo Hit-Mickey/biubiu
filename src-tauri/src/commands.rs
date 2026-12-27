@@ -76,9 +76,7 @@ pub fn store_set(
             state.audio.emit_state();
         }
         state.audio.reporter.set_enabled(reporting);
-        let ffmpeg = state.resolve_ffmpeg_path();
-        state.audio.set_ffmpeg_path(ffmpeg.clone());
-        state.downloads.set_ffmpeg_path(ffmpeg);
+        state.downloads.set_ffmpeg_path(state.resolve_ffmpeg_path());
     }
     Ok(())
 }
@@ -724,11 +722,6 @@ pub fn audio_set_metadata(state: State<'_, Arc<AppState>>, meta: NativeTrackMeta
 #[tauri::command]
 pub fn audio_sync_queue(state: State<'_, Arc<AppState>>, snapshot: NativeQueueSnapshot) {
     state.audio.sync_queue(snapshot);
-}
-
-#[tauri::command]
-pub fn audio_set_fft_enabled(state: State<'_, Arc<AppState>>, enabled: bool) {
-    state.audio.set_fft_enabled(enabled);
 }
 
 // ======================== Downloads ========================

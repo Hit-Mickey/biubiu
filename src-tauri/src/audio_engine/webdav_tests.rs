@@ -67,7 +67,7 @@ async fn mpv_webdav_stall_updates_system_clock_and_respects_pause() {
         })).unwrap();
         let http = Arc::new(BiliHttpClient::new(root.path().into(), Default::default()).unwrap());
         let dav = Arc::new(WebDavManager::new(db.clone(), http.clone()));
-        let engine = AudioEngineHandle::new(http, dav, db, PathBuf::new());
+        let engine = AudioEngineHandle::new(http, dav, db);
         for manual_pause in [false, true] {
             let (tx, rx) = mpsc::channel();
             *engine.smtc_tx.lock() = Some(tx);

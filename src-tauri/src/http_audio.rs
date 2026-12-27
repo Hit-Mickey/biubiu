@@ -90,7 +90,7 @@ impl HttpAudio {
     }
 
     // Only a claimed WebDAV decoder may wait through a network handover.
-    // Speculative reads, spectrum analysis and ordinary HTTP keep short retries.
+    // Speculative reads and ordinary HTTP keep short retries.
     pub(crate) fn enable_playback_recovery(&mut self, cancel: CancellationToken) {
         self.playback = Some(cancel);
     }

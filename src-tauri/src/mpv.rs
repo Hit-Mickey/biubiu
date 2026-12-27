@@ -557,7 +557,7 @@ mod tests {
                 if scenario == "clear+prefetch" {
                     dav.clear_cache().unwrap();
                 }
-                let engine = AudioEngineHandle::new(http, dav.clone(), db.clone(), PathBuf::new());
+                let engine = AudioEngineHandle::new(http, dav.clone(), db.clone());
                 if scenario != "cold" {
                     engine.sync_queue(serde_json::from_value(queue.clone()).unwrap());
                 }
@@ -605,7 +605,7 @@ mod tests {
         let db = Arc::new(StorageManager::new(root.path().into()).unwrap());
         let http = Arc::new(BiliHttpClient::new(root.path().into(), Default::default()).unwrap());
         let webdav = Arc::new(WebDavManager::new(db.clone(), http.clone()));
-        let engine = AudioEngineHandle::new(http, webdav, db, PathBuf::new());
+        let engine = AudioEngineHandle::new(http, webdav, db);
         let play = |offset| {
             engine
                 .play(PlayRequest {

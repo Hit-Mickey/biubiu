@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Reproduce the small standalone FFmpeg used for audio decoding and download muxing.
+# Reproduce the small standalone FFmpeg used for muxing downloads.
 root=$(cd "$(dirname "$0")/.." && pwd)
 version=8.1.3
 checksum=7138d28c96d9d3e3af4ee3d8cad72741f8ffb40da90c1112235dea3ecd3178a3
@@ -57,7 +57,7 @@ cd "build-$name"
   --enable-protocol=file,pipe,http,https,tcp,tls \
   --enable-demuxer=mov,matroska,asf,ogg,wav,aiff,flac,mp3,aac,mpegts,ac3,eac3 \
   --enable-decoder=aac,aac_latm,alac,flac,mp3,vorbis,opus,wmav1,wmav2,wmapro,wmalossless,ac3,eac3,pcm_s16le,pcm_s24le,pcm_s32le,pcm_f32le,pcm_s16be,pcm_s24be \
-  --enable-encoder=pcm_f32le --enable-muxer=pcm_f32le,mp4,ipod,matroska,flac,mp3 \
+  --enable-muxer=mp4,ipod,matroska,flac,mp3 \
   --enable-filter=aresample,aformat,anull --enable-parser=aac,h264,hevc,mpegaudio,flac,vorbis,opus,ac3 \
   --enable-bsf=aac_adtstoasc,h264_metadata,hevc_metadata
 "${MAKE:-make}" -j"${JOBS:-4}"

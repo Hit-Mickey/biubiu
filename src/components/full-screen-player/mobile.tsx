@@ -20,7 +20,6 @@ import { hexToHsl, isHex } from "@/common/utils/color";
 import { usePhoneDrawer } from "@/common/utils/phone-drawer";
 import { formatUrlProtocol, openBiliVideoLink } from "@/common/utils/url";
 import { userProfileOptions } from "@/common/utils/user-profile";
-import AudioWaveform from "@/components/audio-waveform";
 import IconButton from "@/components/icon-button";
 import Image from "@/components/image";
 import Lyrics from "@/components/lyrics";
@@ -54,8 +53,7 @@ function PhonePlayer({ lyrics }: { lyrics: TrackLyrics }) {
   const track = usePlayList(s => s.getPlayItem());
   const close = useModalStore(s => s.closeFullScreenPlayer);
   const loggedIn = useUser(s => s.user?.isLogin);
-  const { showCover, showLyrics, showBlurredBackground, showSpectrum, spectrumColor, backgroundColor, lyricsColor } =
-    useFullScreenPlayerSettings();
+  const { showCover, showLyrics, showBlurredBackground, backgroundColor, lyricsColor } = useFullScreenPlayerSettings();
   const [focusLyrics, setFocusLyrics] = useState(false);
   const [actions, setActions] = useState(false);
   const navigate = useNavigate();
@@ -161,7 +159,6 @@ function PhonePlayer({ lyrics }: { lyrics: TrackLyrics }) {
       </div>
 
       <div className="phone-player-footer">
-        {showSpectrum && <AudioWaveform width={360} height={24} barCount={60} barColor={spectrumColor} />}
         <MusicPlayProgress className="phone-seek" />
         <div className="phone-transport grid grid-cols-[1fr_auto_1fr] items-center">
           <div>{bili && loggedIn && <MusicFavButton />}</div>

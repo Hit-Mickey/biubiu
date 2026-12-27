@@ -15,7 +15,7 @@ if (process.platform !== "win32") {
     decoders.status !== 0 ||
     !/\bwmav2\b/.test(decoders.stdout) ||
     muxers.status !== 0 ||
-    !/\bf32le\b/.test(muxers.stdout)
+    !/\bmp4\b/.test(muxers.stdout)
   ) {
     const build = spawnSync("bash", ["scripts/build-ffmpeg.sh"], { stdio: "inherit" });
     process.exitCode = build.status ?? 1;

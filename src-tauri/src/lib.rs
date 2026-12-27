@@ -176,7 +176,6 @@ pub fn run() {
             commands::audio_set_loop,
             commands::audio_set_metadata,
             commands::audio_sync_queue,
-            commands::audio_set_fft_enabled,
             commands::download_get_list,
             commands::download_add_task,
             commands::download_add_task_list,
@@ -254,12 +253,7 @@ pub fn run() {
             } else {
                 "ffmpeg"
             });
-            let audio = AudioEngineHandle::new(
-                http.clone(),
-                webdav.clone(),
-                storage.clone(),
-                placeholder_ffmpeg.clone(),
-            );
+            let audio = AudioEngineHandle::new(http.clone(), webdav.clone(), storage.clone());
             let downloads = DownloadManager::new(storage.clone(), http.clone(), placeholder_ffmpeg);
             #[cfg(desktop)]
             let desktop_lyrics = DesktopLyricsManager::new(storage.clone());
@@ -286,9 +280,7 @@ pub fn run() {
                 is_quitting: Arc::new(AtomicBool::new(false)),
             });
 
-            let resolved_ffmpeg = state.resolve_ffmpeg_path();
-            state.audio.set_ffmpeg_path(resolved_ffmpeg.clone());
-            state.downloads.set_ffmpeg_path(resolved_ffmpeg);
+            state.downloads.set_ffmpeg_path(state.resolve_ffmpeg_path());
 
             let port = tauri::async_runtime::block_on(media_server::start_media_server(
                 media_token,

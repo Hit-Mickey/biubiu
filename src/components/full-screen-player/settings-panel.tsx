@@ -20,71 +20,46 @@ const FullScreenPlayerSettingsPanel = ({ isUiVisible = true }: { isUiVisible?: b
   );
   const playItem = list.find(item => item.id === playId);
   const isLocal = playItem?.source === "local" && window.electron.getPlatform() !== "android";
-  const {
-    showLyrics,
-    showSpectrum,
-    showCover,
-    showBlurredBackground,
-    backgroundColor,
-    spectrumColor,
-    lyricsColor,
-    update,
-  } = useFullScreenPlayerSettings(
-    useShallow(s => ({
-      showLyrics: s.showLyrics,
-      showSpectrum: s.showSpectrum,
-      showCover: s.showCover,
-      showBlurredBackground: s.showBlurredBackground,
-      backgroundColor: s.backgroundColor,
-      spectrumColor: s.spectrumColor,
-      lyricsColor: s.lyricsColor,
-      update: s.update,
-    })),
-  );
+  const { showLyrics, showCover, showBlurredBackground, backgroundColor, lyricsColor, update } =
+    useFullScreenPlayerSettings(
+      useShallow(s => ({
+        showLyrics: s.showLyrics,
+        showCover: s.showCover,
+        showBlurredBackground: s.showBlurredBackground,
+        backgroundColor: s.backgroundColor,
+        lyricsColor: s.lyricsColor,
+        update: s.update,
+      })),
+    );
 
   const { control, setValue } = useForm({
     defaultValues: {
       showLyrics,
-      showSpectrum,
       showCover,
       showBlurredBackground,
       backgroundColor,
-      spectrumColor,
       lyricsColor,
     },
     mode: "onChange",
   });
 
   const [lyricsPickerOpen, setLyricsPickerOpen] = useState(false);
-  const [spectrumPickerOpen, setSpectrumPickerOpen] = useState(false);
   const [backgroundPickerOpen, setBackgroundPickerOpen] = useState(false);
 
   useEffect(() => {
     if (!isUiVisible) {
       setLyricsPickerOpen(false);
-      setSpectrumPickerOpen(false);
       setBackgroundPickerOpen(false);
     }
   }, [isUiVisible]);
 
   useEffect(() => {
     setValue("showLyrics", showLyrics);
-    setValue("showSpectrum", showSpectrum);
     setValue("showCover", showCover);
     setValue("showBlurredBackground", showBlurredBackground);
     setValue("backgroundColor", backgroundColor);
-    setValue("spectrumColor", spectrumColor);
     setValue("lyricsColor", lyricsColor);
-  }, [
-    setValue,
-    showLyrics,
-    showSpectrum,
-    showCover,
-    showBlurredBackground,
-    backgroundColor,
-    spectrumColor,
-    lyricsColor,
-  ]);
+  }, [setValue, showLyrics, showCover, showBlurredBackground, backgroundColor, lyricsColor]);
 
   const values = useWatch({ control });
 
@@ -92,28 +67,24 @@ const FullScreenPlayerSettingsPanel = ({ isUiVisible = true }: { isUiVisible?: b
     if (!values || typeof values !== "object") return;
     update({
       showLyrics: values.showLyrics,
-      showSpectrum: values.showSpectrum,
       showCover: values.showCover,
       showBlurredBackground: values.showBlurredBackground,
     });
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [values?.showLyrics, values?.showSpectrum, values?.showCover, values?.showBlurredBackground, update]);
+  }, [values?.showLyrics, values?.showCover, values?.showBlurredBackground, update]);
 
   useEffect(() => {
     if (!values || typeof values !== "object") return;
-    const sanitizeLyricsColor = (v?: string) => (isHex(v) ? v! : "#ffffff");
-    const sanitizeSpectrumColor = (v?: string) => (v === "currentColor" || isHex(v) ? v! : "currentColor");
-    const sanitizeBackgroundColor = (v?: string) => (isHex(v) ? v! : "#ffffff");
+    const sanitizeColor = (v?: string) => (isHex(v) ? v! : "#ffffff");
     const id = window.setTimeout(() => {
       update({
-        spectrumColor: sanitizeSpectrumColor(values.spectrumColor),
-        lyricsColor: sanitizeLyricsColor(values.lyricsColor),
-        backgroundColor: sanitizeBackgroundColor(values.backgroundColor),
+        lyricsColor: sanitizeColor(values.lyricsColor),
+        backgroundColor: sanitizeColor(values.backgroundColor),
       });
     }, 200);
     return () => window.clearTimeout(id);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [values?.spectrumColor, values?.lyricsColor, values?.backgroundColor, update]);
+  }, [values?.lyricsColor, values?.backgroundColor, update]);
 
   return (
     <div className="full-player-settings-form min-w-[320px] space-y-4">
@@ -153,41 +124,6 @@ const FullScreenPlayerSettingsPanel = ({ isUiVisible = true }: { isUiVisible?: b
       )}
       {values?.showLyrics && <BilingualLyricsSwitch />}
       {window.electron.getPlatform() === "android" && <StatusLyricsLink player />}
-
-      <div className="flex items-center justify-between">
-        <div className="text-medium mr-6">显示频谱图</div>
-        <Controller
-          control={control}
-          name="showSpectrum"
-          render={({ field }) => <Switch isSelected={field.value} onValueChange={field.onChange} />}
-        />
-      </div>
-      {values?.showSpectrum && (
-        <div className="flex items-center justify-between">
-          <div className="text-medium mr-6">频谱图颜色</div>
-          <Controller
-            control={control}
-            name="spectrumColor"
-            render={({ field }) => {
-              const v = field.value;
-              const pickerValue = isHex(v) ? v : "#ffffff";
-              return (
-                <ColorPicker
-                  value={pickerValue}
-                  onChange={hex => field.onChange(hex)}
-                  isOpen={spectrumPickerOpen && isUiVisible}
-                  onOpenChange={setSpectrumPickerOpen}
-                >
-                  <div
-                    className="border-default h-8 w-12 rounded-full border"
-                    style={{ backgroundColor: isHex(v) ? v : undefined }}
-                  />
-                </ColorPicker>
-              );
-            }}
-          />
-        </div>
-      )}
 
       <div className="flex items-center justify-between">
         <div className="text-medium mr-6">显示封面</div>

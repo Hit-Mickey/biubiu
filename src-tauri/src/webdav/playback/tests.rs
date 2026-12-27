@@ -1,5 +1,6 @@
 use super::*;
 use axum::{http::StatusCode, response::IntoResponse, routing::get, Router};
+use std::sync::Arc;
 use std::time::Instant;
 
 const SRC: &str = "biu-webdav://audio/test/item";
@@ -308,23 +309,27 @@ async fn switching_tracks_interrupts_reconnect_backoff() {
 }
 
 #[tokio::test]
-async fn live_spectrum_reuses_playback_bytes_without_a_second_request() {
+async fn playback_keeps_a_bounded_prefix_for_rewinds_without_reopening() {
     let (client, seen) = fixture(false).await;
     tokio::task::spawn_blocking(move || {
         let mut player = Playback::default()
             .claim(SRC)
             .open(client, "/item".into(), None, VERSION, None)
             .unwrap();
-        let (mut monitor, guard) = player.feed.monitor();
         let mut buf = [0; 16384];
-        let mut check = [0; 16384];
         for _ in 0..48 {
             player.read_exact(&mut buf).unwrap();
-            monitor.read_exact(&mut check).unwrap();
-            assert_eq!(buf, check);
         }
-        drop(guard);
-        assert_eq!(monitor.read(&mut check).unwrap(), 0);
+        assert_eq!(player.prefix.len(), PREFIX);
+        assert!(player.prefix.capacity() <= PREFIX);
+        player.rewind().unwrap();
+        player.read_exact(&mut buf).unwrap();
+        assert_eq!(buf.as_slice(), bytes(0, buf.len()));
+        player
+            .seek(SeekFrom::Start((PREFIX - buf.len()) as u64))
+            .unwrap();
+        player.read_exact(&mut buf).unwrap();
+        assert_eq!(buf.as_slice(), bytes(PREFIX - buf.len(), PREFIX));
         assert_eq!(seen.lock().len(), 1);
     })
     .await

@@ -107,17 +107,13 @@ impl BiliHttpClient {
         Ok(())
     }
 
-    pub fn media_client(&self, loopback: bool) -> Result<reqwest::blocking::Client, String> {
+    pub fn media_client(&self) -> Result<reqwest::blocking::Client, String> {
         let mut builder = reqwest::blocking::Client::builder()
             .user_agent(USER_AGENT_STR)
-            .connect_timeout(Duration::from_secs(12));
-        if loopback {
-            builder = builder.no_proxy().timeout(Duration::from_secs(10));
-        } else {
-            builder = builder.cookie_provider(self.cookie_store.clone());
-            if let Some(proxy) = configured_proxy(&self.proxy.read()) {
-                builder = builder.proxy(proxy);
-            }
+            .connect_timeout(Duration::from_secs(12))
+            .cookie_provider(self.cookie_store.clone());
+        if let Some(proxy) = configured_proxy(&self.proxy.read()) {
+            builder = builder.proxy(proxy);
         }
         builder.build().map_err(|err| err.to_string())
     }

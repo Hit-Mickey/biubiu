@@ -279,7 +279,7 @@ const createAudio = (): HTMLAudioElement => {
   return audio;
 };
 
-export const audio = createAudio();
+const audio = createAudio();
 
 // Never reuse a cached path or a previous session's loopback URL.
 function playbackUrl(item: PlayData) {

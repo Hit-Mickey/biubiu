@@ -169,7 +169,7 @@ it("waits only for the first completed desktop player entrance across unmounts",
   const { useTrackLyrics } = await import("@/components/lyrics/use-track-lyrics");
   const { usePlayList } = await import("@/store/play-list");
   const { useFullScreenPlayerSettings } = await import("@/store/full-screen-player-settings");
-  useFullScreenPlayerSettings.setState({ showLyrics: true, showSpectrum: false, showBlurredBackground: false });
+  useFullScreenPlayerSettings.setState({ showLyrics: true, showBlurredBackground: false });
   usePlayList.setState({
     list: [{ id: "local", type: "audio", source: "local", title: "本地", duration: 120 }],
     playId: "local",

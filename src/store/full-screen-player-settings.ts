@@ -4,11 +4,9 @@ import { persist } from "zustand/middleware";
 export interface FullScreenPlayerSettingsState {
   showLyrics: boolean;
   splitBilingual?: boolean;
-  showSpectrum: boolean;
   showCover: boolean;
   showBlurredBackground: boolean;
   backgroundColor?: string;
-  spectrumColor?: string;
   lyricsColor?: string;
 }
 
@@ -19,13 +17,22 @@ interface Actions {
 
 const defaultSettings: FullScreenPlayerSettingsState = {
   showLyrics: true,
-  showSpectrum: false,
   showCover: true,
   showBlurredBackground: true,
   backgroundColor: undefined,
-  spectrumColor: "currentColor",
   lyricsColor: "#ffffff",
 };
+
+function playerSettings(state: FullScreenPlayerSettingsState) {
+  return {
+    showLyrics: state.showLyrics,
+    splitBilingual: state.splitBilingual,
+    showCover: state.showCover,
+    showBlurredBackground: state.showBlurredBackground,
+    backgroundColor: state.backgroundColor,
+    lyricsColor: state.lyricsColor,
+  };
+}
 
 export const useFullScreenPlayerSettings = create<FullScreenPlayerSettingsState & Actions>()(
   persist(
@@ -36,16 +43,9 @@ export const useFullScreenPlayerSettings = create<FullScreenPlayerSettingsState 
     }),
     {
       name: "full-screen-player-settings",
-      partialize: state => ({
-        showLyrics: state.showLyrics,
-        splitBilingual: state.splitBilingual,
-        showSpectrum: state.showSpectrum,
-        showCover: state.showCover,
-        showBlurredBackground: state.showBlurredBackground,
-        backgroundColor: state.backgroundColor,
-        spectrumColor: state.spectrumColor,
-        lyricsColor: state.lyricsColor,
-      }),
+      version: 1,
+      migrate: saved => playerSettings({ ...defaultSettings, ...(saved as Partial<FullScreenPlayerSettingsState>) }),
+      partialize: state => playerSettings(state),
     },
   ),
 );

@@ -1,7 +1,7 @@
 //! WebDAV streams used directly by the mpv read callbacks. Only the player
 //! and a single speculative reader can retain a prefix. Neither buffers a file.
 use std::io::{self, Read, Seek, SeekFrom};
-use std::sync::{mpsc, Arc};
+use std::sync::mpsc;
 use std::time::Duration;
 
 use axum::body::Bytes;
@@ -17,8 +17,6 @@ const PREFIX: usize = 512 * 1024;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 // Reconnect a silent socket while mpv still has some audio in its queue.
 const CHUNK_TIMEOUT: Duration = Duration::from_secs(4);
-mod monitor;
-pub(crate) use monitor::Feed;
 
 #[cfg(test)]
 mod tests;
@@ -74,26 +72,15 @@ impl Read for Body {
     }
 }
 
-enum Purpose {
-    Playback,
-    Prefetch(CancellationToken),
-    Spectrum,
-}
-
 fn open(
     client: WebDavClient,
     path: String,
     size: Option<u64>,
-    position: u64,
     cancel: CancellationToken,
-    purpose: Purpose,
+    requested: Option<CancellationToken>,
 ) -> io::Result<HttpAudio> {
-    let (playback, requested) = match purpose {
-        Purpose::Playback => (Some(cancel.clone()), None),
-        Purpose::Prefetch(handoff) => (None, Some(handoff)),
-        Purpose::Spectrum => (None, None),
-    };
-    HttpAudio::from_source(size, position, playback, move |start| {
+    let playback = requested.is_none().then(|| cancel.clone());
+    HttpAudio::from_source(size, 0, playback, move |start| {
         let mut headers = HeaderMap::new();
         headers.insert(ACCEPT_ENCODING, HeaderValue::from_static("identity"));
         if let Some(start) = start {
@@ -186,14 +173,8 @@ impl Playback {
         });
         drop(slots);
         tauri::async_runtime::spawn_blocking(move || {
-            let Ok(mut stream) = open(
-                client,
-                path,
-                size,
-                0,
-                cancel.clone(),
-                Purpose::Prefetch(requested.clone()),
-            ) else {
+            let Ok(mut stream) = open(client, path, size, cancel.clone(), Some(requested.clone()))
+            else {
                 return;
             };
             let limit = stream
@@ -270,14 +251,7 @@ impl Lease {
                 p
             }
             None => Prepared {
-                stream: open(
-                    client.clone(),
-                    path.clone(),
-                    size,
-                    0,
-                    self.cancel.clone(),
-                    Purpose::Playback,
-                )?,
+                stream: open(client, path, size, self.cancel.clone(), None)?,
                 prefix: Vec::with_capacity(
                     size.unwrap_or(PREFIX as u64).min(PREFIX as u64) as usize
                 ),
@@ -290,10 +264,9 @@ impl Lease {
         if !prefix.is_empty() {
             writer = writer.and_then(|writer| writer.append(0, &prefix));
         }
-        let feed = Feed::new(client, path, stream.byte_len(), self.cancel.clone(), prefix);
         Ok(Reader {
             stream,
-            feed,
+            prefix,
             writer,
             position: 0,
         })
@@ -302,7 +275,7 @@ impl Lease {
 
 pub(crate) struct Reader {
     stream: HttpAudio,
-    pub feed: Feed,
+    prefix: Vec<u8>,
     writer: Option<AudioWriter>,
     position: u64,
 }
@@ -316,7 +289,11 @@ impl Reader {
 impl Read for Reader {
     fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
         let pos = self.position;
-        let mut count = self.feed.prefix(pos, out);
+        let mut count = if pos < self.prefix.len() as u64 {
+            (&self.prefix[pos as usize..]).read(out)?
+        } else {
+            0
+        };
         if let Some(file) = self.writer.as_mut().filter(|_| count == 0) {
             match file.read_at(pos, out) {
                 Ok(n) => count = n,
@@ -327,7 +304,11 @@ impl Read for Reader {
             self.stream.seek(SeekFrom::Start(pos))?;
             count = self.stream.read(out)?;
             if count > 0 {
-                self.feed.receive(pos, &out[..count]);
+                // Keep the contiguous head for demuxers that seek back to the file header.
+                if pos == self.prefix.len() as u64 && self.prefix.len() < PREFIX {
+                    let n = count.min(PREFIX - self.prefix.len());
+                    self.prefix.extend_from_slice(&out[..n]);
+                }
                 self.writer = self
                     .writer
                     .take()

@@ -388,7 +388,6 @@ pub fn handle_run_window_event(
         WindowEvent::Destroyed => {
             state.window_lifecycle.notify_destroyed(label);
             match label {
-                "main" => state.audio.set_fft_enabled(false),
                 "mini" => {
                     let _ = app.emit("mini://closed", ());
                 }

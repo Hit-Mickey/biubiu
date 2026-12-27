@@ -48,9 +48,9 @@ pub fn create_window(app: &AppHandle, state: &Arc<AppState>) -> tauri::Result<()
     tauri::async_runtime::spawn(async move {
         if let Ok(dir) = call::<String>("binaryDir", json!({})).await {
             let _ = BINARY_DIR.set(dir.into());
-            let path = state_copy.resolve_ffmpeg_path();
-            state_copy.audio.set_ffmpeg_path(path.clone());
-            state_copy.downloads.set_ffmpeg_path(path);
+            state_copy
+                .downloads
+                .set_ffmpeg_path(state_copy.resolve_ffmpeg_path());
         }
     });
     tauri::WebviewWindowBuilder::new(app, "main", tauri::WebviewUrl::App("index.html".into()))

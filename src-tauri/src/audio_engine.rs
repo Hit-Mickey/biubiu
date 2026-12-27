@@ -1,5 +1,4 @@
 mod media_clock;
-mod spectrum;
 #[cfg(all(test, desktop))]
 mod webdav_tests;
 
@@ -20,7 +19,7 @@ use crate::local_music::file_url_to_path_candidates;
 use crate::mpv;
 use crate::storage::StorageManager;
 use crate::webdav::library::{track_version, WebDavManager};
-use crate::webdav::playback::{Feed, Lease};
+use crate::webdav::playback::Lease;
 use media_clock::MediaClock;
 
 const PLAY_MODE_SEQUENCE: u8 = 1;
@@ -224,7 +223,6 @@ struct SharedAudioCore {
     duration_ms: AtomicU64,
     /// Pending seek target in milliseconds (u64::MAX means none)
     seek_target_ms: AtomicU64,
-    fft_enabled: AtomicBool,
 }
 
 impl SharedAudioCore {
@@ -241,7 +239,6 @@ impl SharedAudioCore {
             position_ms: AtomicU64::new(0),
             duration_ms: AtomicU64::new(0),
             seek_target_ms: AtomicU64::new(u64::MAX),
-            fft_enabled: AtomicBool::new(false),
         }
     }
 
@@ -281,7 +278,6 @@ pub struct AudioEngineHandle {
     http: Arc<BiliHttpClient>,
     webdav: Arc<WebDavManager>,
     storage: Arc<StorageManager>,
-    ffmpeg_path: RwLock<PathBuf>,
     current_src: RwLock<String>,
     metadata: RwLock<NativeTrackMetadata>,
     queue: RwLock<NativeQueueSnapshot>,
@@ -318,7 +314,6 @@ impl AudioEngineHandle {
         http: Arc<BiliHttpClient>,
         webdav: Arc<WebDavManager>,
         storage: Arc<StorageManager>,
-        ffmpeg_path: PathBuf,
     ) -> Arc<Self> {
         let engine = Arc::new(Self {
             core: SharedAudioCore::new(),
@@ -337,7 +332,6 @@ impl AudioEngineHandle {
             http,
             webdav,
             storage,
-            ffmpeg_path: RwLock::new(ffmpeg_path),
             current_src: RwLock::new(String::new()),
             metadata: RwLock::new(NativeTrackMetadata::default()),
             queue: RwLock::new(NativeQueueSnapshot::default()),
@@ -356,10 +350,6 @@ impl AudioEngineHandle {
         *self.app_handle.write() = Some(app);
         #[cfg(desktop)]
         self.start_os_media_controls();
-    }
-
-    pub fn set_ffmpeg_path(&self, path: PathBuf) {
-        *self.ffmpeg_path.write() = path;
     }
 
     fn spawn_progress_worker(self: &Arc<Self>) {
@@ -692,10 +682,6 @@ impl AudioEngineHandle {
         }
         let track = self.queue.write().upcoming().cloned();
         self.prepare_track(track);
-    }
-
-    pub fn set_fft_enabled(&self, enabled: bool) {
-        self.core.fft_enabled.store(enabled, Ordering::Relaxed);
     }
 
     pub fn set_volume(&self, volume: f32) {
@@ -1417,46 +1403,22 @@ fn is_bili_media(src: &str) -> bool {
         })
 }
 
-struct Media {
-    input: mpv::Input,
-    spectrum_src: String,
-    feed: Option<Feed>,
-}
-
-impl Media {
-    fn file(file: File, path: String) -> Self {
-        Self {
-            input: mpv::Input::file(file),
-            spectrum_src: path,
-            feed: None,
-        }
-    }
-    fn stream(reader: HttpAudio, url: String) -> Self {
-        let len = reader.byte_len();
-        Self {
-            input: mpv::Input::new(reader, len),
-            spectrum_src: url,
-            feed: None,
-        }
-    }
-}
-
 fn open_media_source(
     engine: &AudioEngineHandle,
     src: &str,
     lease: &mut Lease,
-) -> Result<Media, String> {
+) -> Result<mpv::Input, String> {
     if let Some(rest) = src.strip_prefix("biu-webdav://audio/") {
         let (list_id, track_id) = rest.split_once('/').ok_or("无效的 WebDAV 链接")?;
         let (client, track, cache_audio) = engine.webdav.open_track(list_id, track_id)?;
         let ver = track_version(&track);
         if cache_audio {
-            if let Some((cached, file)) = engine
+            if let Some(file) = engine
                 .webdav
                 .cached_audio_path(&ver, track.size)
-                .and_then(|path| File::open(&path).ok().map(|file| (path, file)))
+                .and_then(|path| File::open(path).ok())
             {
-                return Ok(Media::file(file, cached.to_string_lossy().into_owned()));
+                return Ok(mpv::Input::file(file));
             }
         }
         let reader = lease
@@ -1468,23 +1430,18 @@ fn open_media_source(
                 cache_audio.then_some(&engine.webdav.cache),
             )
             .map_err(|err| format!("无法读取 WebDAV 音频: {err}"))?;
-        return Ok(Media {
-            feed: Some(reader.feed.clone()),
-            input: mpv::Input::webdav(reader),
-            spectrum_src: src.to_owned(),
-        });
+        return Ok(mpv::Input::webdav(reader));
     }
 
     #[cfg(target_os = "android")]
     if src.starts_with("content://") {
-        return Ok(Media::file(
-            crate::android::open_document(src)?,
-            src.to_owned(),
-        ));
+        return Ok(mpv::Input::file(crate::android::open_document(src)?));
     }
 
     if src.starts_with("http://") || src.starts_with("https://") {
-        return Ok(Media::stream(open_http(engine, src)?, src.to_owned()));
+        let stream = open_http(engine, src)?;
+        let len = stream.byte_len();
+        return Ok(mpv::Input::new(stream, len));
     }
     let path = if src.starts_with("file://") {
         file_url_to_path_candidates(src)
@@ -1497,8 +1454,8 @@ fn open_media_source(
     if !path.is_file() {
         return Err("不支持的音频源".into());
     }
-    let file = File::open(&path).map_err(|e| format!("无法打开本地音频文件: {e}"))?;
-    Ok(Media::file(file, path.to_string_lossy().into_owned()))
+    let file = File::open(path).map_err(|e| format!("无法打开本地音频文件: {e}"))?;
+    Ok(mpv::Input::file(file))
 }
 
 fn open_http(engine: &AudioEngineHandle, src: &str) -> Result<HttpAudio, String> {
@@ -1513,7 +1470,7 @@ fn open_http(engine: &AudioEngineHandle, src: &str) -> Result<HttpAudio, String>
             reqwest::header::HeaderValue::from_static(BILI_ORIGIN),
         );
     }
-    HttpAudio::open(engine.http.media_client(false)?, src.to_owned(), headers)
+    HttpAudio::open(engine.http.media_client()?, src.to_owned(), headers)
         .map_err(|err| format!("无法读取音频: {err}"))
 }
 
@@ -1554,11 +1511,7 @@ fn run_player(
     let core = &engine.core;
     let current = || core.generation.load(Ordering::SeqCst) == gen;
     while current() {
-        let Media {
-            input,
-            spectrum_src,
-            feed,
-        } = open_media_source(engine, src, &mut lease)?;
+        let input = open_media_source(engine, src, &mut lease)?;
         if !current() {
             break;
         }
@@ -1568,7 +1521,6 @@ fn run_player(
         let mut started = false;
         let mut seeking = false;
         let mut last_position = Instant::now();
-        let mut spectrum = spectrum::Spectrum::default();
 
         loop {
             if !current() {
@@ -1646,11 +1598,7 @@ fn run_player(
             if restart && restarting_loop && src.starts_with("biu-webdav://audio/") {
                 engine.emit_state();
             }
-            if started && !seeking {
-                spectrum.update(engine, &spectrum_src, feed.as_ref());
-            }
         }
-        drop(spectrum);
         drop(player);
         if !current() {
             return Ok(());

@@ -525,14 +525,3 @@ export function syncNativeQueue(snapshot: NativeQueueSnapshot) {
   if (!isTauriRuntime()) return;
   return invoke<void>("audio_sync_queue", { snapshot });
 }
-
-export function setNativeFftEnabled(enabled: boolean) {
-  if (!isTauriRuntime()) return;
-  void invoke("audio_set_fft_enabled", { enabled }).catch(() => undefined);
-}
-
-export async function subscribeNativeFft(cb: (bars: number[]) => void): Promise<UnlistenFn> {
-  return listen<number[]>("audio://fft", event => {
-    if (Array.isArray(event.payload)) cb(event.payload);
-  });
-}

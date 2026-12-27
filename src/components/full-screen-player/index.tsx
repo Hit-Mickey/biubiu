@@ -13,7 +13,6 @@ import type { TrackLyrics } from "@/components/lyrics/use-track-lyrics";
 import { resolveMediaUrl } from "@/bridge/media-url";
 import { resolvePrimaryColor, Themes } from "@/common/constants/theme";
 import { hexToHsl, isHex } from "@/common/utils/color";
-import AudioWaveform from "@/components/audio-waveform";
 import DesktopLyricsButton from "@/components/desktop-lyrics-button";
 import Lyrics from "@/components/lyrics";
 import PlaybackLinesButton from "@/components/playback-lines-button";
@@ -60,18 +59,15 @@ const FullScreenPlayer = ({ lyrics }: { lyrics: TrackLyrics }) => {
   const playItem = usePlayList(state => state.getPlayItem());
   const primaryPreference = useSettings(s => s.primaryColor);
   const { theme: appTheme } = useTheme();
-  const { showLyrics, showSpectrum, showCover, showBlurredBackground, backgroundColor, spectrumColor, lyricsColor } =
-    useFullScreenPlayerSettings(
-      useShallow(s => ({
-        showLyrics: s.showLyrics,
-        showSpectrum: s.showSpectrum,
-        showCover: s.showCover,
-        showBlurredBackground: s.showBlurredBackground,
-        backgroundColor: s.backgroundColor,
-        spectrumColor: s.spectrumColor,
-        lyricsColor: s.lyricsColor,
-      })),
-    );
+  const { showLyrics, showCover, showBlurredBackground, backgroundColor, lyricsColor } = useFullScreenPlayerSettings(
+    useShallow(s => ({
+      showLyrics: s.showLyrics,
+      showCover: s.showCover,
+      showBlurredBackground: s.showBlurredBackground,
+      backgroundColor: s.backgroundColor,
+      lyricsColor: s.lyricsColor,
+    })),
+  );
   const isLocal = playItem?.source === "local";
 
   const [windowWidth, setWindowWidth] = useState(typeof window !== "undefined" ? window.innerWidth : 1000);
@@ -92,8 +88,6 @@ const FullScreenPlayer = ({ lyrics }: { lyrics: TrackLyrics }) => {
   );
   const [firstOpenFinished, setFirstOpenFinished] = useState(() => hasEntered);
   const [playerContent, setPlayerContent] = useState<HTMLDivElement | null>(null);
-  const controlsRef = useRef<HTMLDivElement>(null);
-  const [controlsHeight, setControlsHeight] = useState(80);
 
   const pageListRef = useRef<HTMLDivElement>(null);
 
@@ -136,14 +130,6 @@ const FullScreenPlayer = ({ lyrics }: { lyrics: TrackLyrics }) => {
     isOpen && showMedia && showBlurredBackground,
   );
 
-  useEffect(() => {
-    const controls = controlsRef.current;
-    if (!isOpen || !showMedia || !showSpectrum || !controls) return;
-    const observer = new ResizeObserver(() => setControlsHeight(controls.offsetHeight || 80));
-    observer.observe(controls);
-    return () => observer.disconnect();
-  }, [isOpen, showMedia, showSpectrum]);
-
   const computedForegroundHex = useMemo(() => {
     if (showBlurredBackground) return undefined;
     const baseBg = backgroundColor && isHex(backgroundColor) ? backgroundColor : Themes[appTheme].colors.background;
@@ -171,8 +157,6 @@ const FullScreenPlayer = ({ lyrics }: { lyrics: TrackLyrics }) => {
 
   const coverWidth = Math.max(260, Math.min(windowWidth * 0.7, windowHeight * 0.48, 520));
   const coverHeight = coverWidth * 0.75;
-  const waveformWidth = Math.min(640, Math.max(400, Math.round(windowWidth * 0.5)));
-  const waveformBarCount = Math.max(48, Math.min(128, Math.round(waveformWidth / 7.5)));
   const toolClass = "bg-foreground/20 text-foreground hover:bg-foreground/30 pointer-events-auto min-w-0 rounded-full";
   const lyricTools = (
     <>
@@ -308,27 +292,7 @@ const FullScreenPlayer = ({ lyrics }: { lyrics: TrackLyrics }) => {
                 )}
               </div>
 
-              {showMedia && showSpectrum && (
-                <div
-                  className="pointer-events-none absolute inset-x-0 z-30 flex w-full justify-center"
-                  style={{
-                    bottom: isUiVisible ? controlsHeight + 12 : 24,
-                    transition: "bottom 300ms ease",
-                  }}
-                >
-                  <div className="mx-auto flex w-full max-w-6xl justify-center px-12">
-                    <AudioWaveform
-                      width={waveformWidth}
-                      height={40}
-                      barCount={waveformBarCount}
-                      barColor={spectrumColor || "currentColor"}
-                    />
-                  </div>
-                </div>
-              )}
-
               <div
-                ref={controlsRef}
                 data-player-controls
                 className={clsx(
                   "absolute inset-x-0 bottom-0 z-40 transform transition-transform duration-300 ease-out",

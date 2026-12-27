@@ -96,11 +96,6 @@
   margin-inline: auto;
 }
 
-.phone-player-footer > canvas {
-  height: 1.5rem;
-  width: 100%;
-}
-
 .phone-seek {
   display: grid;
   width: 100%;

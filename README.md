@@ -129,7 +129,7 @@ node scripts/collect-release.mjs
 
 上面的 `mpv::tests` 集成测试会加载实际的 libmpv，使用静音样本和本机 HTTP 服务检查续播、跳转、倍速、单曲循环、断流重连和错误处理，运行时无需声卡。桌面端发布工作流会在收集安装包前执行这些测试。
 
-FFmpeg 继续用于下载转换和全屏频谱分析。频谱仅在需要显示时启动，网络音频可能产生额外流量。Windows x64 仓库附带精简版 FFmpeg。Linux 和 macOS 首次开发或打包时会从 FFmpeg 官方下载源码、验证摘要并为本机架构编译，需要 Bash、C 编译器和 GNU Make。Windows ARM64 的发布任务使用 CLANGARM64 编译原生 FFmpeg。构建选项和所用源码版本见 [FFmpeg 构建脚本](scripts/build-ffmpeg.sh)，随包分发的许可见 [LGPL 2.1](src-tauri/resources/ffmpeg/COPYING.LGPLv2.1)。
+FFmpeg 用于合并下载的音视频流和封装音频文件。Windows x64 仓库附带精简版 FFmpeg。Linux 和 macOS 首次开发或打包时会从 FFmpeg 官方下载源码、验证摘要并为本机架构编译，需要 Bash、C 编译器和 GNU Make。Windows ARM64 的发布任务使用 CLANGARM64 编译原生 FFmpeg。构建选项和所用源码版本见 [FFmpeg 构建脚本](scripts/build-ffmpeg.sh)，随包分发的许可见 [LGPL 2.1](src-tauri/resources/ffmpeg/COPYING.LGPLv2.1)。
 
 ### 构建 Android APK
 
