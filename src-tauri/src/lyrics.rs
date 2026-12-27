@@ -12,38 +12,154 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 
 use crate::bili_http::USER_AGENT_STR;
+use crate::local_music;
 use crate::storage::StorageManager;
 use crate::webdav::metadata::MAX_LYRIC_LENGTH;
 
 static QQ_IN_FLIGHT: AtomicUsize = AtomicUsize::new(0);
 
-#[derive(PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum LyricSource {
     Local(String),
     WebDav(String),
     Bilibili(String),
 }
 
-type LyricSlot = Arc<tokio::sync::Mutex<Option<Value>>>;
+#[cfg(any(target_os = "android", test))]
+impl LyricSource {
+    pub(crate) fn from_track(track: &crate::audio_engine::NativeQueueTrack) -> Option<Self> {
+        match track.source.as_deref()? {
+            "local" => track.audio_url.clone().map(Self::Local),
+            "webdav" => track.web_dav_list_id.clone().map(Self::WebDav),
+            _ => None,
+        }
+    }
+
+    pub(crate) async fn load(
+        self,
+        id: &str,
+        storage: &StorageManager,
+        webdav: &crate::webdav::library::WebDavManager,
+    ) -> Result<Option<Value>, String> {
+        match self {
+            Self::Local(url) => read_local(storage, url, None).await,
+            Self::WebDav(list) => Ok(webdav
+                .get_track_lyrics(&list, id)
+                .await?
+                .filter(|s| !s.trim().is_empty())
+                .map(Value::String)),
+            Self::Bilibili(_) => Ok(None),
+        }
+    }
+}
+
+pub(crate) async fn read_local(
+    storage: &StorageManager,
+    audio_url: String,
+    embedded: Option<String>,
+) -> Result<Option<Value>, String> {
+    #[cfg(target_os = "android")]
+    if audio_url.starts_with("content://") {
+        let sidecars = crate::android::call::<Vec<String>>(
+            "documentLyrics",
+            serde_json::json!({"uri":audio_url}),
+        )
+        .await
+        .unwrap_or_default();
+        return tokio::task::spawn_blocking(move || {
+            let sidecar = sidecars
+                .into_iter()
+                .filter_map(|uri| crate::android::open_document(&uri).ok())
+                .find_map(local_music::read_sidecar);
+            let text = match sidecar.or(embedded) {
+                Some(text) => Some(text),
+                None => {
+                    local_music::read_embedded_lyrics(crate::android::open_document(&audio_url)?)
+                }
+            };
+            Ok(text.map(Value::String))
+        })
+        .await
+        .map_err(|e| e.to_string())?;
+    }
+    let dirs = storage.get_local_music_dirs();
+    tokio::task::spawn_blocking(move || local_music::read_local_lyrics(&audio_url, &dirs, embedded))
+        .await
+        .map(|text| text.filter(|s| !s.trim().is_empty()).map(Value::String))
+        .map_err(|e| e.to_string())
+}
+
+#[derive(Default)]
+struct LoadedLyrics {
+    value: Option<Value>,
+    // Use a confirmed miss once at handoff. Reopening the player may still retry.
+    prefetched_empty: bool,
+}
+
+type LyricSlot = Arc<tokio::sync::Mutex<LoadedLyrics>>;
 
 struct PlaybackEntry {
     id: String,
     source: LyricSource,
     value: LyricSlot,
+    // Moving the entry from next to current preserves an in-flight read.
+    _cancel: Option<tokio_util::sync::DropGuard>,
 }
 
 #[derive(Default)]
 struct PlaybackCache {
     revision: u64,
     entry: Option<PlaybackEntry>,
+    next: Option<PlaybackEntry>,
 }
 
 #[derive(Default)]
 pub struct PlaybackLyrics(Mutex<PlaybackCache>);
 
 impl PlaybackLyrics {
+    pub(crate) async fn seed_embedded(
+        &self,
+        id: &str,
+        source: LyricSource,
+        text: String,
+        storage: &StorageManager,
+    ) {
+        // A sidecar or an earlier overlay request has priority over the embedded tag.
+        let slot = {
+            let mut cache = self.0.lock();
+            if cache
+                .entry
+                .as_ref()
+                .is_some_and(|e| e.id != id || e.source != source)
+            {
+                return;
+            }
+            cache.slot(id, source.clone()).1
+        };
+        let mut result = slot.lock().await;
+        if result.value.is_none() {
+            result.value = match source {
+                LyricSource::Local(url) => {
+                    read_local(storage, url, Some(text)).await.ok().flatten()
+                }
+                LyricSource::WebDav(_) => Some(Value::String(text)),
+                LyricSource::Bilibili(_) => None,
+            };
+        }
+    }
+
     pub fn retain_track(&self, id: Option<&str>) {
         let mut cache = self.0.lock();
+        if cache
+            .next
+            .as_ref()
+            .is_some_and(|e| Some(e.id.as_str()) == id)
+        {
+            cache.revision += 1;
+            cache.entry = cache.next.take();
+            return;
+        }
+        cache.next = None;
         if cache
             .entry
             .as_ref()
@@ -51,6 +167,50 @@ impl PlaybackLyrics {
         {
             cache.entry = None;
         }
+    }
+
+    #[cfg(any(target_os = "android", test))]
+    pub(crate) fn discard_next(&self) {
+        self.0.lock().next = None;
+    }
+
+    #[cfg(any(target_os = "android", test))]
+    pub(crate) fn prepare(
+        &self,
+        id: String,
+        source: LyricSource,
+        load: impl Future<Output = Result<Option<Value>, String>> + Send + 'static,
+    ) {
+        let mut cache = self.0.lock();
+        if [&cache.entry, &cache.next]
+            .into_iter()
+            .flatten()
+            .any(|e| e.id == id && e.source == source)
+        {
+            return;
+        }
+        let slot = LyricSlot::default();
+        // Reserve before scheduling so even an immediate skip joins the same read.
+        let mut writer = slot.clone().try_lock_owned().expect("new lyric slot");
+        let cancel = tokio_util::sync::CancellationToken::new();
+        cache.next = Some(PlaybackEntry {
+            id,
+            source,
+            value: slot,
+            _cancel: Some(cancel.clone().drop_guard()),
+        });
+        tauri::async_runtime::spawn(async move {
+            tokio::select! {
+                biased;
+                _ = cancel.cancelled() => {}
+                result = load => {
+                    if let Ok(value) = result {
+                        writer.prefetched_empty = value.is_none();
+                        writer.value = value;
+                    }
+                }
+            }
+        });
     }
 
     // The per-song lock coalesces reads across windows. Switching songs detaches an
@@ -61,29 +221,41 @@ impl PlaybackLyrics {
         source: LyricSource,
         load: impl Future<Output = Result<Option<Value>, String>>,
     ) -> Result<(u64, Option<Value>), String> {
-        let (revision, slot) = {
-            let mut cache = self.0.lock();
-            if !cache
-                .entry
-                .as_ref()
-                .is_some_and(|e| e.id == id && e.source == source)
-            {
-                cache.revision += 1;
-                cache.entry = Some(PlaybackEntry {
-                    id: id.to_owned(),
-                    source,
-                    value: LyricSlot::default(),
-                });
-            }
-            (cache.revision, cache.entry.as_ref().unwrap().value.clone())
-        };
-        let mut value = slot.lock().await;
-        if value.is_none() {
-            *value = load.await?;
+        let (revision, slot) = self.0.lock().slot(id, source);
+        let mut result = slot.lock().await;
+        if result.value.is_none() && !std::mem::take(&mut result.prefetched_empty) {
+            result.value = load.await?;
         }
-        Ok((revision, value.clone()))
+        Ok((revision, result.value.clone()))
     }
+}
 
+impl PlaybackCache {
+    fn slot(&mut self, id: &str, source: LyricSource) -> (u64, LyricSlot) {
+        if !self
+            .entry
+            .as_ref()
+            .is_some_and(|e| e.id == id && e.source == source)
+        {
+            self.revision += 1;
+            // A short track can start preparing its successor before its own
+            // first read. Only consume the matching prepared entry.
+            self.entry = Some(
+                self.next
+                    .take_if(|e| e.id == id && e.source == source)
+                    .unwrap_or_else(|| PlaybackEntry {
+                        id: id.to_owned(),
+                        source,
+                        value: LyricSlot::default(),
+                        _cancel: None,
+                    }),
+            );
+        }
+        (self.revision, self.entry.as_ref().unwrap().value.clone())
+    }
+}
+
+impl PlaybackLyrics {
     pub async fn save_subtitles(&self, revision: u64, lines: Vec<Value>) {
         if lines.is_empty() {
             return;
@@ -99,7 +271,7 @@ impl PlaybackLyrics {
                 .map(|entry| entry.value.clone())
         };
         if let Some(slot) = slot {
-            slot.lock().await.get_or_insert(Value::Array(lines));
+            slot.lock().await.value.get_or_insert(Value::Array(lines));
         }
     }
 }
@@ -512,6 +684,62 @@ mod tests {
         cache.retain_track(None);
         read().await.unwrap();
         assert_eq!(calls.load(Ordering::Relaxed), 2);
+    }
+
+    #[tokio::test]
+    async fn late_first_read_preserves_upcoming_lyrics_and_replacement_cancels_the_old_one() {
+        let cache = PlaybackLyrics::default();
+        let source = || LyricSource::WebDav("list".into());
+        let (mut stale, dropped) = tokio::sync::oneshot::channel::<()>();
+        cache.prepare("skipped".into(), source(), async move {
+            stale.closed().await;
+            Ok(None)
+        });
+        cache.prepare("next".into(), source(), async { Ok(Some(json!("next"))) });
+        tokio::time::timeout(Duration::from_secs(2), dropped)
+            .await
+            .unwrap()
+            .unwrap_err();
+        cache
+            .read("current", source(), async { Ok(Some(json!("current"))) })
+            .await
+            .unwrap();
+        cache.retain_track(Some("next"));
+        let (_, text) = cache
+            .read("next", source(), async { panic!("lost prepared lyrics") })
+            .await
+            .unwrap();
+        assert_eq!(text, Some(json!("next")));
+        cache.prepare("later".into(), source(), async { Ok(Some(json!("later"))) });
+        cache.discard_next();
+        assert!(cache.0.lock().next.is_none());
+        assert_eq!(cache.0.lock().entry.as_ref().unwrap().id, "next");
+    }
+
+    #[tokio::test]
+    async fn a_prepared_miss_is_used_once_but_an_error_is_retried_at_handoff() {
+        let cache = PlaybackLyrics::default();
+        let source = || LyricSource::WebDav("list".into());
+        cache.prepare("a".into(), source(), async { Ok(None) });
+        cache.retain_track(Some("a"));
+        let (_, missing) = cache
+            .read("a", source(), async { panic!("duplicate lookup") })
+            .await
+            .unwrap();
+        assert!(missing.is_none());
+        let load = || async { Ok(Some(json!("recovered"))) };
+        assert_eq!(
+            cache.read("a", source(), load()).await.unwrap().1,
+            Some(json!("recovered"))
+        );
+        cache.prepare("b".into(), source(), async {
+            Err("connection reset".into())
+        });
+        cache.retain_track(Some("b"));
+        assert_eq!(
+            cache.read("b", source(), load()).await.unwrap().1,
+            Some(json!("recovered"))
+        );
     }
 
     #[tokio::test]

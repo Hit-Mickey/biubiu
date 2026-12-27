@@ -284,6 +284,7 @@ pub fn run() {
 
             let port = tauri::async_runtime::block_on(media_server::start_media_server(
                 media_token,
+                state.audio.clone(),
                 webdav.clone(),
                 storage.clone(),
             ))

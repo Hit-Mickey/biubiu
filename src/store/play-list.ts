@@ -11,6 +11,7 @@ import { isTauriRuntime } from "@/bridge/env";
 import {
   NativeAudioAdapter,
   type NativeAudioStateSnapshot,
+  type NativeFileTags,
   type NativeQueueTrack,
   syncNativeMetadata,
   syncNativeQueue,
@@ -52,6 +53,7 @@ export interface PlayData {
   cover?: string;
   /** UP name */
   ownerName?: string;
+  album?: string;
   /** up mid */
   ownerMid?: number;
   playCount?: number;
@@ -350,6 +352,7 @@ function nativeTrack(item: PlayData): NativeQueueTrack {
 }
 
 let syncedList: PlayData[] | undefined;
+let syncingList: PlayData[] | undefined;
 let queueSyncPending = false;
 let queueSyncRunning = false;
 let queueHydrating = false;
@@ -390,6 +393,7 @@ async function flushNativeQueue() {
   while (queueSyncPending) {
     queueSyncPending = false;
     const s = usePlayList.getState();
+    syncingList = s.list;
     try {
       // Only an acknowledged full snapshot can be followed by a list-less one.
       await syncNativeQueue({
@@ -403,13 +407,15 @@ async function flushNativeQueue() {
         playMode: s.playMode,
         shouldKeepPagesOrderInRandomPlayMode: s.shouldKeepPagesOrderInRandomPlayMode,
       });
-      syncedList = s.list;
+      syncedList = syncingList;
       retry = true;
     } catch {
       syncedList = undefined;
       if (retry) queueSyncPending = true;
       else log.warn("原生播放队列同步失败，下次更新时将重新同步");
       retry = false;
+    } finally {
+      syncingList = undefined;
     }
   }
   queueSyncRunning = false;
@@ -664,6 +670,7 @@ export const usePlayList = create<State & Action>()(
                   ) {
                     shuffle = { playId: selected.id, length: get().list.length, offset: snap.randomOffset };
                   }
+                  if (snap.fileTags) applyFileTags(snap.fileTags);
                   if (hydratedFromBackend)
                     usePlayProgress.getState().setCurrentTime(Math.round((snap.currentTime || 0) * 100) / 100);
                 } finally {
@@ -743,9 +750,8 @@ export const usePlayList = create<State & Action>()(
               }
               if (!nativeTrackEventUnlisten) {
                 await import("@tauri-apps/api/event")
-                  .then(({ listen }) =>
-                    listen<NativeAudioStateSnapshot>("audio://track-changed", event => {
-                      const payload = event.payload;
+                  .then(async ({ listen }) => {
+                    function adopt(payload: NativeAudioStateSnapshot) {
                       if (!payload) return;
                       const changed =
                         payload.playId && payload.playId !== get().playId
@@ -768,12 +774,44 @@ export const usePlayList = create<State & Action>()(
                           if (typeof payload.volume === "number") state.volume = payload.volume;
                           if (typeof payload.muted === "boolean") state.isMuted = payload.muted;
                         });
+                        if (payload.fileTags) applyFileTags(payload.fileTags);
                         if (changed) usePlayProgress.getState().setCurrentTime(payload.currentTime);
                       } finally {
                         suppressNativeTrackSwitch = false;
                       }
-                    }),
-                  )
+                    }
+                    const stopTags = await listen<NativeFileTags>("audio://file-tags", event =>
+                      applyFileTags(event.payload),
+                    );
+                    const stopTrack = await listen<NativeAudioStateSnapshot>("audio://track-changed", event =>
+                      adopt(event.payload),
+                    );
+                    // A suspended WebView can miss both events. Reconcile the native
+                    // cursor and its tags without starting the decoder again.
+                    const resume = async () => {
+                      if (document.hidden || !(audio instanceof NativeAudioAdapter)) return;
+                      const previous = get().playId;
+                      const attempt = playAttempt;
+                      const { invoke } = await import("@tauri-apps/api/core");
+                      const snapshot = await invoke<NativeAudioStateSnapshot>("audio_get_state").catch(() => null);
+                      if (
+                        !snapshot?.src ||
+                        !snapshot.playId ||
+                        snapshot.isLoading ||
+                        previous !== get().playId ||
+                        attempt !== playAttempt
+                      )
+                        return;
+                      if (snapshot.playId !== previous) adopt(snapshot);
+                      else if (snapshot.fileTags) applyFileTags(snapshot.fileTags);
+                    };
+                    document.addEventListener("visibilitychange", resume);
+                    return () => {
+                      stopTags();
+                      stopTrack();
+                      document.removeEventListener("visibilitychange", resume);
+                    };
+                  })
                   .then(fn => {
                     nativeTrackEventUnlisten = fn;
                   })
@@ -1415,8 +1453,36 @@ export const usePlayList = create<State & Action>()(
   ),
 );
 
+let applyingFileTags = false;
+function applyFileTags(tags: NativeFileTags) {
+  const state = usePlayList.getState();
+  if (state.playId !== tags.id) return;
+  const index = state.list.findIndex(item => item.id === tags.id);
+  const item = state.list[index];
+  if (
+    !item ||
+    (tags.webDavListId ? item.source !== "webdav" || item.webDavListId !== tags.webDavListId : item.source !== "local")
+  )
+    return;
+  applyingFileTags = true;
+  try {
+    usePlayList.setState(draft => {
+      const current = draft.list[index];
+      if (tags.title) current.title = tags.title;
+      if (tags.artist) current.ownerName = tags.artist;
+      if (tags.album) current.album = tags.album;
+      if (tags.duration && tags.duration > 0) current.duration = tags.duration;
+      if (current.cover !== (tags.cover ?? undefined)) current.cover = tags.cover ?? undefined;
+      if (tags.lossless != null) current.isLossless = tags.lossless;
+    });
+  } finally {
+    applyingFileTags = false;
+  }
+}
+
 async function updateWebDavPlaybackInfo(item: PlayData) {
-  if (!item.webDavListId) return;
+  // Native playback reads the same file header as mpv, even with the app in the background.
+  if (isTauriRuntime() || !item.webDavListId) return;
   try {
     const metadata = await window.electron.getWebDavTrackMetadata(item.webDavListId, item.id);
     const cover = metadata.hasCover ? webDavMediaUrl("cover", item.webDavListId, item.id) : undefined;
@@ -1506,6 +1572,12 @@ function resetAudioAndPlay(url: string) {
 
 // 切换歌曲时，更新当前播放的歌曲信息
 usePlayList.subscribe(async (state, prevState) => {
+  if (applyingFileTags) {
+    // Metadata originated in the player. Preserve any in-flight list acknowledgement.
+    if (syncingList === prevState.list) syncingList = state.list;
+    if (syncedList === prevState.list) syncedList = state.list;
+    return;
+  }
   if (state.playId !== prevState.playId || state.playMode !== prevState.playMode) shuffle = undefined;
   if (
     state.list !== prevState.list ||

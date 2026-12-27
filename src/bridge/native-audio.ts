@@ -3,6 +3,17 @@ import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 
 import { isTauriRuntime } from "./env";
 
+export interface NativeFileTags {
+  id: string;
+  webDavListId?: string | null;
+  title?: string | null;
+  artist?: string | null;
+  album?: string | null;
+  duration?: number | null;
+  cover?: string | null;
+  lossless?: boolean | null;
+}
+
 export interface NativeAudioStateSnapshot {
   timeline: number;
   src: string;
@@ -21,6 +32,7 @@ export interface NativeAudioStateSnapshot {
   title?: string;
   artist?: string;
   cover?: string;
+  fileTags?: NativeFileTags;
   playMode?: number;
   isSingle?: boolean;
 }

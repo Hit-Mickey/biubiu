@@ -100,7 +100,7 @@ const ListItem = ({ data, isLogin, isPlaying, onAction, onClose, onPress }: Prop
                   }
             }
           >
-            {data.source === "local" ? "本地音乐" : data.ownerName || (data.source === "webdav" ? "WebDAV" : "未知")}
+            {data.ownerName || (data.source === "local" ? "本地音乐" : data.source === "webdav" ? "WebDAV" : "未知")}
           </span>
         </div>
         <Dropdown

@@ -8,6 +8,30 @@ import org.junit.Test
 class StatusLyricsTest {
     private val track = StatusLyricTrack("A", longArrayOf(800, 2500, 6100), arrayOf("A", "B", "C"))
 
+    @Test fun parsesEmbeddedLinesOnTheServiceClockWithoutThePlayer() {
+        val raw = "[offset:250]\n[00:04.0][00:00.900]First<00:02> line\n译文\n[00:03.00]\n[00:07.01]Second\n[00:07.01]第二句"
+        val parsed = requireNotNull(StatusLyricsParser.parse("A", raw, "", false))
+        assertEquals(listOf(650L, 3750L, 6760L), parsed.times.toList())
+        assertEquals(listOf("First line　译文", "First line　译文", "Second　第二句"), parsed.lines.toList())
+        assertEquals(0, parsed.lineAt(3300))
+        val hidden = requireNotNull(StatusLyricsParser.parse("A", raw, "", true))
+        assertEquals(listOf("First line", "First line", "Second"), hidden.lines.toList())
+    }
+
+    @Test fun matchesSavedTranslationAndYrcAndIgnoresUntimedText() {
+        val raw = "[1000,2000](1000,1000,0)One(2000,1000,0) two\n[00:05]Last"
+        val parsed = requireNotNull(StatusLyricsParser.parse("A", raw, "[00:01]一二\n[00:05]末", false))
+        assertEquals(listOf("One two　一二", "Last　末"), parsed.lines.toList())
+        assertNull(StatusLyricsParser.parse("A", "[ar:author]\nplain text", "", false))
+    }
+
+    @Test fun boundsRepeatedCuesAndKeepsOnlyTheActiveTrack() {
+        val raw = (0..5100).joinToString("") { "[${it}:00]" } + "test"
+        val result = requireNotNull(StatusLyricsParser.parse("A", raw, "", false))
+        assertEquals(5000, result.lines.size)
+        assertSame(result.lines.first(), result.lines.last())
+    }
+
     @Test fun keepsLastLineAndHandlesBackwardSeeks() {
         assertEquals(0, track.lineAt(-200))
         assertEquals(0, track.lineAt(2499))

@@ -19,7 +19,8 @@ const FullScreenPlayerSettingsPanel = ({ isUiVisible = true }: { isUiVisible?: b
     })),
   );
   const playItem = list.find(item => item.id === playId);
-  const isLocal = playItem?.source === "local" && window.electron.getPlatform() !== "android";
+  const missingLocalCover =
+    playItem?.source === "local" && !playItem.cover && window.electron.getPlatform() !== "android";
   const { showLyrics, showCover, showBlurredBackground, backgroundColor, lyricsColor, update } =
     useFullScreenPlayerSettings(
       useShallow(s => ({
@@ -131,7 +132,7 @@ const FullScreenPlayerSettingsPanel = ({ isUiVisible = true }: { isUiVisible?: b
           control={control}
           name="showCover"
           render={({ field }) => (
-            <Switch isSelected={field.value} onValueChange={field.onChange} isDisabled={isLocal} />
+            <Switch isSelected={field.value} onValueChange={field.onChange} isDisabled={missingLocalCover} />
           )}
         />
       </div>

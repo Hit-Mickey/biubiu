@@ -81,9 +81,8 @@ const LeftControl = () => {
             navigate(`/user/${playItem.ownerMid}`, userProfileOptions(playItem.ownerMid, playItem.ownerName));
           }}
         >
-          {playItem?.source === "local"
-            ? "本地音乐"
-            : playItem?.ownerName || (playItem?.source === "webdav" ? "WebDAV" : "未知")}
+          {playItem?.ownerName ||
+            (playItem?.source === "local" ? "本地音乐" : playItem?.source === "webdav" ? "WebDAV" : "未知")}
         </span>
       </div>
       <div className="flex items-center">

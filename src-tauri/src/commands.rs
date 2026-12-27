@@ -23,9 +23,9 @@ use crate::desktop_lyrics::{
 use crate::download::{MediaDownloadTask, MediaDownloadTaskInput};
 use crate::external_playlist::{self, ExternalPlaylist, ExternalPlaylistRef};
 use crate::font::{self, FontInfo};
+use crate::local_music::LocalMusicItem;
 #[cfg(desktop)]
-use crate::local_music::ResolvedLocalMusic;
-use crate::local_music::{self, LocalMusicItem};
+use crate::local_music::{self, ResolvedLocalMusic};
 use crate::lyrics::{
     self, GetNeteaseLyricsParams, LyricText, QQLyricSong, SearchLrclibParams, SearchNeteaseParams,
 };
@@ -364,6 +364,8 @@ pub fn lyrics_update_track(
             "key": key, "offset": record["offset"].as_f64().unwrap_or(0.0), "text": adopted.then_some(&record)
         }));
     }
+    #[cfg(target_os = "android")]
+    crate::android::status_lyrics::updated(&key);
     #[cfg(mobile)]
     let _ = (app, record);
     Ok(())
@@ -381,39 +383,7 @@ pub async fn lyrics_read_local(
         .read(
             &track_id,
             lyrics::LyricSource::Local(audio_url.clone()),
-            async {
-                #[cfg(target_os = "android")]
-                if audio_url.starts_with("content://") {
-                    let sidecars = crate::android::call::<Vec<String>>(
-                        "documentLyrics",
-                        serde_json::json!({"uri":audio_url}),
-                    )
-                    .await
-                    .unwrap_or_default();
-                    return tokio::task::spawn_blocking(move || {
-                        let sidecar = sidecars
-                            .into_iter()
-                            .filter_map(|uri| crate::android::open_document(&uri).ok())
-                            .find_map(local_music::read_sidecar);
-                        sidecar
-                            .or_else(|| {
-                                crate::android::open_document(&audio_url)
-                                    .ok()
-                                    .and_then(local_music::read_embedded_lyrics)
-                            })
-                            .map(Value::String)
-                    })
-                    .await
-                    .map_err(|e| e.to_string());
-                }
-                let dirs = state.storage.get_local_music_dirs();
-                tokio::task::spawn_blocking(move || {
-                    local_music::read_local_lyrics(&audio_url, &dirs)
-                })
-                .await
-                .map(|text| text.filter(|s| !s.trim().is_empty()).map(Value::String))
-                .map_err(|e| e.to_string())
-            },
+            lyrics::read_local(&state.storage, audio_url, None),
         )
         .await?;
     Ok(value)

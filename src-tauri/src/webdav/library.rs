@@ -60,7 +60,7 @@ pub struct WebDavListInput {
     pub remove_remote_files: bool,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct WebDavTrackPublic {
     pub id: String,
@@ -980,34 +980,99 @@ impl WebDavManager {
             let client = self.build_client(&url, &username, &password)?;
             if let Ok(parsed) = read_remote_audio_tags(&client, &track, TagPurpose::Metadata).await
             {
-                if let Some(cover) = &parsed.cover {
-                    self.remember_cover(&ver, cover);
-                }
-                let updated = {
-                    let mut data = self.data.write();
-                    let list = data
-                        .lists
-                        .iter_mut()
-                        .find(|l| l.id == list_id)
-                        .ok_or("未找到对应的 WebDAV 列表")?;
-                    let current = list
-                        .tracks
-                        .iter_mut()
-                        .find(|t| t.id == track_id)
-                        .ok_or("未找到对应的 WebDAV 歌曲")?;
-                    if track_version(current) != ver {
-                        return Ok(to_public_track(current));
-                    }
-                    apply_parsed_tags(current, parsed, ver);
-                    (list.synced_at, to_public_track(current))
-                };
-                self.save_snapshot();
-                self.emit_tags(list_id, updated.0, std::slice::from_ref(&updated.1));
-                return Ok(updated.1);
+                return self.record_tags(list_id, track_id, ver, parsed);
             }
         }
 
         Ok(to_public_track(&track))
+    }
+
+    fn record_tags(
+        &self,
+        list_id: &str,
+        track_id: &str,
+        version: String,
+        parsed: ParsedAudioTags,
+    ) -> Result<WebDavTrackPublic, String> {
+        if let Some(cover) = &parsed.cover {
+            self.remember_cover(&version, cover);
+        }
+        let (synced_at, updated) = {
+            let mut data = self.data.write();
+            let list = data
+                .lists
+                .iter_mut()
+                .find(|l| l.id == list_id)
+                .ok_or("未找到对应的 WebDAV 列表")?;
+            let current = list
+                .tracks
+                .iter_mut()
+                .find(|t| t.id == track_id)
+                .ok_or("未找到对应的 WebDAV 歌曲")?;
+            if track_version(current) != version {
+                return Ok(to_public_track(current));
+            }
+            let previous = current.metadata_parsed.then(|| to_public_track(current));
+            apply_parsed_tags(current, parsed, version);
+            let updated = to_public_track(current);
+            if previous.as_ref() == Some(&updated) {
+                return Ok(updated);
+            }
+            (list.synced_at, updated)
+        };
+        self.save_snapshot();
+        self.emit_tags(list_id, synced_at, std::slice::from_ref(&updated));
+        Ok(updated)
+    }
+
+    pub(crate) async fn playback_tags(
+        &self,
+        list_id: &str,
+        track_id: &str,
+        prefix: tokio::sync::oneshot::Receiver<Arc<Vec<u8>>>,
+        duration: f64,
+    ) -> Result<(WebDavTrackPublic, Option<String>), String> {
+        use super::metadata::{parse_tags_from_bytes, playback_file};
+        let (url, username, track, cache_audio) = self.track_details(list_id, track_id)?;
+        let version = track_version(&track);
+        let file = cache_audio
+            .then(|| self.cached_audio_path(&version, track.size))
+            .flatten();
+        let mut parsed = if let Some(path) = file {
+            tokio::task::spawn_blocking(move || playback_file(std::fs::File::open(path).ok()?))
+                .await
+                .ok()
+                .flatten()
+        } else if let Ok(Ok(bytes)) =
+            tokio::time::timeout(std::time::Duration::from_secs(2), prefix).await
+        {
+            let format = track.format.clone();
+            tokio::task::spawn_blocking(move || {
+                let (tags, ok) = parse_tags_from_bytes(&bytes, &format, TagPurpose::Playback);
+                ok.then_some(tags)
+            })
+            .await
+            .ok()
+            .flatten()
+        } else {
+            None
+        };
+        // The stream may start at a seek position, or have artwork larger than its head.
+        if parsed.is_none() {
+            let client =
+                self.build_client(&url, &username, &self.resolve_password(&url, &username))?;
+            parsed = read_remote_audio_tags(&client, &track, TagPurpose::Playback)
+                .await
+                .ok();
+        }
+        let Some(mut tags) = parsed else {
+            return Ok((to_public_track(&track), None));
+        };
+        if duration.is_finite() && duration > 0.0 {
+            tags.duration = Some((duration * 100.0).round() / 100.0);
+        }
+        let lyrics = tags.lyrics.take().filter(|_| track.lyric_path.is_none());
+        Ok((self.record_tags(list_id, track_id, version, tags)?, lyrics))
     }
 
     pub(crate) async fn track_thumbnail(&self, list_id: &str, track_id: &str) -> Option<Vec<u8>> {
@@ -1098,16 +1163,26 @@ impl WebDavManager {
         list_id: &str,
         track_id: &str,
     ) -> Result<Option<String>, String> {
-        let (client, track, _) = self.open_track(list_id, track_id)?;
+        let (client, track, cache_audio) = self.open_track(list_id, track_id)?;
         if let Some(ref lrc_path) = track.lyric_path {
             if let Ok(Some(text)) = read_lyric_file(&client, lrc_path).await {
                 return Ok(Some(text));
             }
         }
-        Ok(read_remote_audio_tags(&client, &track, TagPurpose::Lyrics)
+        if cache_audio {
+            if let Some(path) = self.cached_audio_path(&track_version(&track), track.size) {
+                if let Ok(Ok(text)) = tokio::task::spawn_blocking(move || {
+                    std::fs::File::open(path).map(crate::local_music::read_embedded_lyrics)
+                })
+                .await
+                {
+                    return Ok(text);
+                }
+            }
+        }
+        read_remote_audio_tags(&client, &track, TagPurpose::Lyrics)
             .await
-            .ok()
-            .and_then(|parsed| parsed.lyrics))
+            .map(|parsed| parsed.lyrics)
     }
 
     pub fn open_track(
@@ -1152,7 +1227,12 @@ impl WebDavManager {
         self.cache.complete_audio(version, size)
     }
 
-    pub(crate) fn prefetch(&self, list: &str, id: &str) {
+    pub(crate) fn prefetch(
+        &self,
+        list: &str,
+        id: &str,
+        lyrics: Option<super::playback::PrefixLyrics>,
+    ) {
         let Ok((client, track, cache_audio)) = self.open_track(list, id) else {
             self.playback.discard();
             return;
@@ -1168,6 +1248,7 @@ impl WebDavManager {
             client,
             track.path,
             track.size,
+            lyrics.filter(|_| track.lyric_path.is_none()),
         );
     }
 

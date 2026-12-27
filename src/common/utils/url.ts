@@ -6,7 +6,12 @@ export const getUrlParams = (url: string) => {
 };
 
 export const formatUrlProtocol = (url?: string) => {
-  if (url && !url.startsWith("http") && !url.startsWith(`${webDavScheme}://`)) {
+  if (
+    url &&
+    !url.startsWith("http") &&
+    !url.startsWith(`${webDavScheme}://`) &&
+    !url.startsWith("biu-local://cover/")
+  ) {
     return `https:${url}`;
   }
 

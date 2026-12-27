@@ -45,7 +45,7 @@ fn thumbnail(bytes: &[u8], edge: u32) -> Option<Vec<u8>> {
     Some(jpeg)
 }
 
-async fn decode(work: impl FnOnce() -> Option<Vec<u8>> + Send + 'static) -> Option<Vec<u8>> {
+async fn decode<T: Send + 'static>(work: impl FnOnce() -> Option<T> + Send + 'static) -> Option<T> {
     let permit = DECODER.acquire().await.ok()?;
     tokio::task::spawn_blocking(move || {
         let _permit = permit;
@@ -87,6 +87,49 @@ fn embedded_thumbnail(file: File) -> Option<Vec<u8>> {
     }
 }
 
+// Use the same source as mpv. A restored playlist may start before the
+// library index is populated. Only keep the current track's preview in RAM.
+pub(crate) async fn local_playback_tags(
+    _storage: Arc<StorageManager>,
+    src: String,
+) -> Option<(crate::webdav::metadata::ParsedAudioTags, axum::body::Bytes)> {
+    decode(move || {
+        #[cfg(target_os = "android")]
+        let file = crate::android::open_document(&src).ok()?;
+        #[cfg(desktop)]
+        let file = {
+            let dirs = _storage.get_local_music_dirs();
+            crate::local_music::file_url_to_path_candidates(&src)
+                .into_iter()
+                .find_map(|path| {
+                    let path = path.to_str()?;
+                    dirs.iter().find_map(|dir| local_file(dir, path))
+                })?
+        };
+        let tags = crate::webdav::metadata::playback_file(file)?;
+        let jpeg = tags
+            .cover
+            .as_ref()
+            .and_then(|(_, bytes)| thumbnail(bytes, 256));
+        Some((tags, jpeg.unwrap_or_default().into()))
+    })
+    .await
+}
+
+fn local_file(_dir: &str, path: &str) -> Option<File> {
+    #[cfg(desktop)]
+    let file = {
+        let path = std::fs::canonicalize(path).ok()?;
+        if path.parent()? != std::fs::canonicalize(_dir).ok()? {
+            return None;
+        }
+        File::open(path).ok()?
+    };
+    #[cfg(target_os = "android")]
+    let file = crate::android::open_document(path).ok()?;
+    Some(file)
+}
+
 pub(crate) async fn local_thumbnail(storage: Arc<StorageManager>, id: String) -> Option<Vec<u8>> {
     decode(move || {
         let (dir, path, version) = storage.local_cover_file(&id)?;
@@ -96,17 +139,7 @@ pub(crate) async fn local_thumbnail(storage: Arc<StorageManager>, id: String) ->
         if let Some(jpeg) = storage.thumbnail(&version) {
             return Some(jpeg);
         }
-        #[cfg(desktop)]
-        let file = {
-            let path = std::fs::canonicalize(path).ok()?;
-            if path.parent()? != std::fs::canonicalize(dir).ok()? {
-                return None;
-            }
-            File::open(path).ok()?
-        };
-        #[cfg(target_os = "android")]
-        let file = crate::android::open_document(&path).ok()?;
-        let jpeg = embedded_thumbnail(file)?;
+        let jpeg = embedded_thumbnail(local_file(&dir, &path)?)?;
         storage.cache_thumbnail(&version, &jpeg);
         Some(jpeg)
     })

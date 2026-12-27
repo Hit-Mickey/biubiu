@@ -34,6 +34,7 @@ internal class StatusLyricsState {
     var appVisible = false
     var inPlayer = false
     var enabled = false
+    var hideTranslation = false
     var style = StatusLyricStyle()
     var track: StatusLyricTrack? = null
     var offset = 0L
@@ -47,6 +48,7 @@ internal class StatusLyricsState {
         when (args.getString("kind")) {
             "style" -> {
                 val data = args.getJSONObject("style")
+                hideTranslation = data.optBoolean("hideTranslation")
                 style = StatusLyricStyle(
                     horizontal = data.getInt("horizontal").coerceIn(0, 100),
                     vertical = data.getInt("vertical").coerceIn(0, 200),

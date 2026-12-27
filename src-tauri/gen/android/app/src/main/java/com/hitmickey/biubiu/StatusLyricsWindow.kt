@@ -35,7 +35,14 @@ internal class StatusLyricsWindow(private val service: PlaybackService) {
         service.createDisplayContext(display).createWindowContext(LayoutParams.TYPE_APPLICATION_OVERLAY, null)
     } else service
     private val manager = context.getSystemService(WindowManager::class.java)
-    private val line = LyricLineView(context)
+    private val line = LyricLineView(context) {
+        // WindowManager can detach the view independently of remove(). Wait until
+        // the current detach completes before trying to add the same view again.
+        if (added) {
+            added = false
+            retry()
+        }
+    }
     private val params = LayoutParams(
         1, 1, LayoutParams.TYPE_APPLICATION_OVERLAY,
         LayoutParams.FLAG_NOT_FOCUSABLE or LayoutParams.FLAG_NOT_TOUCHABLE or LayoutParams.FLAG_LAYOUT_IN_SCREEN,
@@ -56,14 +63,28 @@ internal class StatusLyricsWindow(private val service: PlaybackService) {
     private var added = false
     private var closed = false
     private val main = Handler(Looper.getMainLooper())
+    private var attempts = 0
+    private val recheck = Runnable { refresh(waitForWake = true) }
+    private val verifyAttachment = Runnable {
+        // addView returns before the first traversal. Only reset the retry budget
+        // once the window has actually stayed attached.
+        if (line.isAttachedToWindow) attempts = 0
+        else if (added) {
+            remove()
+            retry()
+        }
+    }
     private val ops = service.getSystemService(AppOpsManager::class.java)
     private val permission = AppOpsManager.OnOpChangedListener { _, _ ->
         // Revocation may happen while the WebView is in the background.
-        main.post { if (!closed) refresh() }
+        main.post { refreshFromEvent() }
     }
     private val screen = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
-            if (intent.action == Intent.ACTION_SCREEN_OFF) remove() else refresh()
+            if (intent.action == Intent.ACTION_SCREEN_OFF) {
+                main.removeCallbacks(recheck)
+                remove()
+            } else refreshFromEvent(waitForWake = true)
         }
     }
 
@@ -73,47 +94,72 @@ internal class StatusLyricsWindow(private val service: PlaybackService) {
             addAction(Intent.ACTION_SCREEN_ON)
             addAction(Intent.ACTION_USER_PRESENT)
         }
-        if (Build.VERSION.SDK_INT >= 33) service.registerReceiver(screen, filter, Context.RECEIVER_NOT_EXPORTED)
-        else service.registerReceiver(screen, filter)
+        // Only protected system broadcasts belong in this filter. USER_PRESENT can
+        // come from SystemUI's own UID, which RECEIVER_NOT_EXPORTED would reject.
+        service.registerReceiver(screen, filter)
         runCatching { ops.startWatchingMode(AppOpsManager.OPSTR_SYSTEM_ALERT_WINDOW, service.packageName, permission) }
     }
 
     fun sync(track: StatusLyricTrack, style: StatusLyricStyle, offset: Long, rate: Double) {
         line.configure(track, style, offset, rate)
-        refresh()
+        refreshFromEvent()
     }
 
-    private fun refresh() {
-        if (!service.getSystemService(PowerManager::class.java).isInteractive ||
-            service.getSystemService(KeyguardManager::class.java).isKeyguardLocked ||
-            !Settings.canDrawOverlays(service)) {
-            remove()
-            return
-        }
-        val metrics = context.resources.displayMetrics
-        val width = if (Build.VERSION.SDK_INT >= 30) manager.currentWindowMetrics.bounds.width() else metrics.widthPixels
-        val style = line.style
-        val w = style.widthPx(width, metrics.density)
-        val h = line.lineHeight
-        val x = style.leftPx(width, metrics.density)
-        val changed = params.width != w || params.height != h || params.x != x || params.y != style.vertical
-        params.width = w
-        params.height = h
-        params.x = x
-        params.y = style.vertical
+    private fun refreshFromEvent(waitForWake: Boolean = false) {
+        main.removeCallbacks(recheck)
+        attempts = 0
+        refresh(waitForWake)
+    }
+
+    private fun retry() {
+        main.removeCallbacks(verifyAttachment)
+        if (closed || attempts >= 5) return
+        main.removeCallbacks(recheck)
+        main.postDelayed(recheck, 200L shl attempts)
+        attempts++
+    }
+
+    private fun refresh(waitForWake: Boolean) {
+        if (closed) return
         try {
-            if (!added) {
+            val interactive = service.getSystemService(PowerManager::class.java).isInteractive
+            if (!interactive || service.getSystemService(KeyguardManager::class.java).isKeyguardLocked) {
+                // SCREEN_ON / USER_PRESENT can arrive before the display and keyguard are ready.
+                remove()
+                if (interactive || waitForWake) retry()
+                return
+            }
+            if (!Settings.canDrawOverlays(service)) {
+                remove()
+                return
+            }
+            val metrics = context.resources.displayMetrics
+            val width = if (Build.VERSION.SDK_INT >= 30) manager.currentWindowMetrics.bounds.width() else metrics.widthPixels
+            val style = line.style
+            val w = style.widthPx(width, metrics.density)
+            val h = line.lineHeight
+            val x = style.leftPx(width, metrics.density)
+            val changed = params.width != w || params.height != h || params.x != x || params.y != style.vertical
+            params.width = w
+            params.height = h
+            params.x = x
+            params.y = style.vertical
+            if (!added || line.parent == null) {
+                main.removeCallbacks(verifyAttachment)
                 manager.addView(line, params)
                 added = true
+                main.postDelayed(verifyAttachment, 1000L)
             } else if (changed) manager.updateViewLayout(line, params)
         } catch (e: RuntimeException) {
             // Permission can be revoked between canDrawOverlays and addView.
             remove()
+            retry()
             Log.w("BiuBiu", "Unable to attach status lyrics", e)
         }
     }
 
     private fun remove() {
+        main.removeCallbacks(verifyAttachment)
         if (!added) return
         added = false
         runCatching { manager.removeViewImmediate(line) }
@@ -121,13 +167,14 @@ internal class StatusLyricsWindow(private val service: PlaybackService) {
 
     fun close() {
         closed = true
+        main.removeCallbacks(recheck)
         runCatching { ops.stopWatchingMode(permission) }
         remove()
         service.unregisterReceiver(screen)
     }
 }
 
-private class LyricLineView(context: Context) : View(context), Runnable {
+private class LyricLineView(context: Context, private val detached: () -> Unit) : View(context), Runnable {
     private val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
         style = Paint.Style.FILL
@@ -158,21 +205,32 @@ private class LyricLineView(context: Context) : View(context), Runnable {
         val metrics = paint.fontMetrics
         lineHeight = ceil(metrics.bottom - metrics.top + 2 * textInset).toInt()
         baseline = (lineHeight - metrics.ascent - metrics.descent) / 2f
-        index = -1
-        if (isAttachedToWindow) {
-            removeCallbacks(this)
-            run()
-        }
+        restart()
     }
 
     override fun onAttachedToWindow() {
         super.onAttachedToWindow()
-        run()
+        restart()
+    }
+
+    override fun onWindowVisibilityChanged(visibility: Int) {
+        super.onWindowVisibilityChanged(visibility)
+        // A different app may temporarily hide overlays without detaching them.
+        restart(visibility)
+    }
+
+    private fun restart(visibility: Int = windowVisibility) {
+        removeCallbacks(this)
+        if (isAttachedToWindow && visibility == VISIBLE) {
+            index = -1
+            run()
+        }
     }
 
     override fun onDetachedFromWindow() {
         removeCallbacks(this)
         super.onDetachedFromWindow()
+        detached()
     }
 
     override fun run() {

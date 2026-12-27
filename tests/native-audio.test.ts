@@ -144,6 +144,46 @@ it("keeps WebDAV switches lightweight when the same metadata has missing optiona
   expect(queueCalls()).toHaveLength(2);
   expect(queueCalls()[1].playId).toBe("two");
   expect(queueCalls()[1]).not.toHaveProperty("list");
+  const fileTags = { id: "one", webDavListId: "list", title: "Embedded", cover: "biu-webdav://cover/list/one" };
+  send("track-changed", { ...state(2, 0), playId: "one", src: "biu-webdav://audio/list/one", fileTags });
+  send("file-tags", { ...fileTags, webDavListId: "other", title: "Unrelated" });
+  expect(usePlayList.getState().list[0]).toMatchObject(fileTags);
+});
+
+it("applies local tags after automatic handoff without replaying, resending the queue or taking late artwork", async () => {
+  const snap = { ...state(1, 30), src: "file:///a.flac", playId: "a", queueReady: true };
+  const store = await localQueue(snap);
+  send("track-changed", { ...snap, timeline: 2, playId: "b", src: "file:///b.flac", currentTime: 0 });
+  send("file-tags", { id: "b", artist: "Singer", album: "Record", title: "Title", cover: "biu-local://cover/b" });
+  send("file-tags", { id: "a", cover: "biu-local://cover/a" });
+  expect(store.getState().list[1]).toMatchObject({
+    ownerName: "Singer",
+    album: "Record",
+    title: "Title",
+    cover: "biu-local://cover/b",
+  });
+  expect(store.getState().list[0].cover).toBeUndefined();
+  await vi.waitFor(() => expect(queueCalls()).toHaveLength(2));
+  expect(queueCalls()[1]).not.toHaveProperty("list");
+  expect(invoke.mock.calls.some(([command]) => command === "audio_play")).toBe(false);
+});
+
+it("picks up the current native tags when a hidden player missed the switch and the artwork event", async () => {
+  const listeners = vi.spyOn(document, "addEventListener");
+  const snapshot = { ...state(3, 8), playId: "a", src: "file:///a.flac", queueReady: true };
+  const store = await localQueue(snapshot);
+  const resume = listeners.mock.calls.find(([name]) => name === "visibilitychange")?.[1];
+  expect(typeof resume).toBe("function");
+  const tags = { id: "b", title: "Background", artist: "Tester", album: "B", cover: "biu-local://cover/b" };
+  Object.assign(snapshot, { timeline: 4, playId: "b", src: "file:///b.flac", fileTags: tags });
+  await (resume as () => Promise<void>)();
+  expect(store.getState().playId).toBe("b");
+  expect(store.getState().getPlayItem()).toMatchObject({
+    title: tags.title,
+    ownerName: tags.artist,
+    cover: tags.cover,
+  });
+  expect(invoke.mock.calls.some(([command]) => command === "audio_play")).toBe(false);
 });
 
 it.each([true, false])("adopts mini player controls and consumed nextId with a loaded decoder = %s", async loaded => {

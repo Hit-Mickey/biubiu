@@ -307,12 +307,16 @@ pub(crate) fn read_embedded_lyrics(file: File) -> Option<String> {
         .read_properties(false)
         .read_cover_art(false)
         .parsing_mode(ParsingMode::Relaxed);
-    let mut tagged = Probe::new(std::io::BufReader::new(file))
+    let tagged = Probe::new(std::io::BufReader::new(file))
         .options(options)
         .guess_file_type()
         .ok()?
         .read()
         .ok()?;
+    lyrics_from_tags(tagged)
+}
+
+pub(crate) fn lyrics_from_tags(mut tagged: lofty::file::TaggedFile) -> Option<String> {
     let mut plain = None;
     for item in tagged.tags().iter().flat_map(|tag| tag.items()) {
         if let Some(text) = lyric_value(item) {
@@ -343,7 +347,11 @@ pub(crate) fn read_embedded_lyrics(file: File) -> Option<String> {
     plain
 }
 
-pub fn read_local_lyrics(audio_url: &str, allowed_roots: &[String]) -> Option<String> {
+pub fn read_local_lyrics(
+    audio_url: &str,
+    allowed_roots: &[String],
+    embedded: Option<String>,
+) -> Option<String> {
     let canon_roots: Vec<PathBuf> = allowed_roots
         .iter()
         .filter_map(|r| std::fs::canonicalize(r).ok())
@@ -378,7 +386,7 @@ pub fn read_local_lyrics(audio_url: &str, allowed_roots: &[String]) -> Option<St
             }
         }
 
-        return File::open(audio_canon).ok().and_then(read_embedded_lyrics);
+        return embedded.or_else(|| File::open(audio_canon).ok().and_then(read_embedded_lyrics));
     }
     None
 }

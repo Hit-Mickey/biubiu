@@ -20,21 +20,28 @@ use crate::webdav::library::{track_version, WebDavManager};
 #[derive(Clone)]
 struct MediaServerState {
     token: String,
+    audio: Arc<crate::audio_engine::AudioEngineHandle>,
     webdav: Arc<WebDavManager>,
     storage: Arc<StorageManager>,
 }
 
 pub async fn start_media_server(
     token: String,
+    audio: Arc<crate::audio_engine::AudioEngineHandle>,
     webdav: Arc<WebDavManager>,
     storage: Arc<StorageManager>,
 ) -> Result<u16, String> {
     let state = MediaServerState {
         token,
+        audio,
         webdav,
         storage,
     };
-    let app = Router::new()
+    let app = Router::new();
+    #[cfg(desktop)]
+    let app = app.route("/now-playing/{key}", get(handle_system_artwork));
+    let app = app
+        .route("/local/cover/{track_id}", get(handle_local_cover))
         .route("/thumbnail/local/{track_id}", get(handle_thumbnail))
         .route(
             "/thumbnail/webdav/{list_id}/{track_id}",
@@ -94,6 +101,58 @@ async fn handle_thumbnail(
         None => Response::builder()
             .status(StatusCode::NO_CONTENT)
             .header("Cache-Control", "no-store")
+            .body(Body::empty())
+            .unwrap(),
+    }
+}
+
+#[cfg(desktop)]
+async fn handle_system_artwork(
+    State(state): State<MediaServerState>,
+    Path(key): Path<String>,
+) -> Response {
+    match state.audio.system_artwork(&key) {
+        Some(jpeg) => Response::builder()
+            .header("Content-Type", "image/jpeg")
+            .header("Cache-Control", "private, no-store")
+            .body(Body::from(jpeg))
+            .unwrap(),
+        None => Response::builder()
+            .status(StatusCode::NOT_FOUND)
+            .body(Body::empty())
+            .unwrap(),
+    }
+}
+
+async fn handle_local_cover(
+    State(state): State<MediaServerState>,
+    Path(id): Path<String>,
+    Query(query): Query<HashMap<String, String>>,
+) -> Response {
+    if !check_token(&state, &query) {
+        return Response::builder()
+            .status(StatusCode::FORBIDDEN)
+            .body(Body::empty())
+            .unwrap();
+    }
+    let edge = query.get("edge").and_then(|value| value.parse().ok());
+    let image = match state.audio.local_playback_cover(&id, edge) {
+        Some(image) => Some(image),
+        None => local_thumbnail(state.storage, id)
+            .await
+            .filter(|jpeg| !jpeg.is_empty())
+            .map(|jpeg| ("image/jpeg".into(), jpeg.into())),
+    };
+    match image {
+        Some((mime, bytes)) => Response::builder()
+            .header("Content-Type", mime)
+            .header("Access-Control-Allow-Origin", "*")
+            .header("X-Content-Type-Options", "nosniff")
+            .header("Cache-Control", "private, no-cache")
+            .body(Body::from(bytes))
+            .unwrap(),
+        None => Response::builder()
+            .status(StatusCode::NOT_FOUND)
             .body(Body::empty())
             .unwrap(),
     }

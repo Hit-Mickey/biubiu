@@ -68,7 +68,7 @@ const FullScreenPlayer = ({ lyrics }: { lyrics: TrackLyrics }) => {
       lyricsColor: s.lyricsColor,
     })),
   );
-  const isLocal = playItem?.source === "local";
+  const hasCover = showCover && Boolean(playItem?.pageCover || playItem?.cover);
 
   const [windowWidth, setWindowWidth] = useState(typeof window !== "undefined" ? window.innerWidth : 1000);
   const [windowHeight, setWindowHeight] = useState(typeof window !== "undefined" ? window.innerHeight : 800);
@@ -241,7 +241,7 @@ const FullScreenPlayer = ({ lyrics }: { lyrics: TrackLyrics }) => {
               </div>
 
               <div ref={setPlayerContent} className="player-content flex h-full w-full items-center justify-center">
-                {showMedia && !isLocal && showCover && (
+                {showMedia && hasCover && (
                   <div
                     className={clsx(
                       "player-cover flex h-full w-full items-center px-12",
@@ -272,7 +272,7 @@ const FullScreenPlayer = ({ lyrics }: { lyrics: TrackLyrics }) => {
                   <div
                     className={clsx(
                       "player-lyrics h-full w-full overflow-hidden px-12 py-24",
-                      !showCover || isLocal ? "flex items-center justify-center" : "",
+                      !hasCover ? "flex items-center justify-center" : "",
                     )}
                   >
                     <Lyrics
@@ -280,7 +280,7 @@ const FullScreenPlayer = ({ lyrics }: { lyrics: TrackLyrics }) => {
                       item={playItem}
                       lyrics={lyrics}
                       color={lyricsColor}
-                      centered={!showCover || isLocal}
+                      centered={!hasCover}
                       showControls={isUiVisible}
                       deferRendering={!showMedia}
                       extraControls={lyricTools}

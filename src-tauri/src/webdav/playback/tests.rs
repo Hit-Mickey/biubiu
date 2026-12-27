@@ -71,6 +71,7 @@ async fn prefetch_is_bounded_and_playback_caches_the_same_response() {
             client.clone(),
             "/item".into(),
             Some(SIZE as u64),
+            None,
         );
     }
     tokio::task::spawn_blocking(move || {
@@ -119,6 +120,7 @@ async fn early_play_reuses_pending_request_and_resume_seeks_directly() {
         VERSION.into(),
         client.clone(),
         "/item".into(),
+        None,
         None,
     );
     tokio::task::spawn_blocking(move || {
@@ -180,6 +182,7 @@ async fn click_takes_the_available_prefix_before_slow_second_chunk() {
         client.clone(),
         "/item".into(),
         Some(8),
+        None,
     );
     tokio::time::timeout(Duration::from_secs(3), started.notified())
         .await

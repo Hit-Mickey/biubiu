@@ -18,6 +18,10 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 // Reconnect a silent socket while mpv still has some audio in its queue.
 const CHUNK_TIMEOUT: Duration = Duration::from_secs(4);
 
+// A parsed file with no lyrics sends None. A dropped sender means the caller
+// still needs to probe (incomplete prefix, sidecar, or an early stream handoff).
+pub(crate) type PrefixLyrics = tokio::sync::oneshot::Sender<Option<String>>;
+
 #[cfg(test)]
 mod tests;
 
@@ -143,6 +147,7 @@ pub(crate) struct Playback(Mutex<Slots>);
 pub(crate) struct Lease {
     cancel: CancellationToken,
     pending: Option<Pending>,
+    tags: Option<tokio::sync::oneshot::Sender<std::sync::Arc<Vec<u8>>>>,
 }
 
 impl Playback {
@@ -153,6 +158,7 @@ impl Playback {
         client: WebDavClient,
         path: String,
         size: Option<u64>,
+        lyrics: Option<PrefixLyrics>,
     ) {
         let mut slots = self.0.lock();
         if let Some(old) = slots.pending.as_ref() {
@@ -196,6 +202,15 @@ impl Playback {
             // release the socket, especially for servers that ignored Range.
             if !requested.is_cancelled() {
                 stream.close_response();
+                // Borrow the existing prefix on the blocking reader. Never wait for
+                // lyrics when playback has already requested this connection.
+                if let Some(tx) = lyrics.filter(|tx| !tx.is_closed() && !cancel.is_cancelled()) {
+                    use super::metadata::{parse_tags_from_bytes, TagPurpose};
+                    let (tags, parsed) = parse_tags_from_bytes(&prefix, "", TagPurpose::Lyrics);
+                    if parsed {
+                        let _ = tx.send(tags.lyrics);
+                    }
+                }
             }
             let _ = tx.send(Prepared { stream, prefix });
         });
@@ -233,11 +248,22 @@ impl Playback {
         Lease {
             cancel: slots.active.clone(),
             pending,
+            tags: None,
         }
     }
 }
 
 impl Lease {
+    pub(crate) fn tag_prefix(&mut self) -> tokio::sync::oneshot::Receiver<std::sync::Arc<Vec<u8>>> {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.tags = Some(tx);
+        rx
+    }
+
+    pub(crate) fn cancellation(&self) -> CancellationToken {
+        self.cancel.clone()
+    }
+
     pub fn open(
         &mut self,
         client: WebDavClient,
@@ -270,23 +296,40 @@ impl Lease {
         if !prefix.is_empty() {
             writer = writer.and_then(|writer| writer.append(0, &prefix));
         }
-        Ok(Reader {
+        let mut reader = Reader {
             stream,
-            prefix,
+            prefix: std::sync::Arc::new(prefix),
+            tags: self.tags.take(),
             writer,
             position: 0,
-        })
+        };
+        reader.share_prefix();
+        Ok(reader)
     }
 }
 
 pub(crate) struct Reader {
     stream: HttpAudio,
-    prefix: Vec<u8>,
+    prefix: std::sync::Arc<Vec<u8>>,
+    tags: Option<tokio::sync::oneshot::Sender<std::sync::Arc<Vec<u8>>>>,
     writer: Option<AudioWriter>,
     position: u64,
 }
 
 impl Reader {
+    // Once the head is complete it is immutable. The tag worker can borrow it
+    // without another request, a 512 KiB copy, or parsing on mpv's read thread.
+    fn share_prefix(&mut self) {
+        if self.tags.is_some()
+            && (self.prefix.len() == PREFIX
+                || self.stream.byte_len() == Some(self.prefix.len() as u64))
+        {
+            if let Some(sender) = self.tags.take() {
+                let _ = sender.send(self.prefix.clone());
+            }
+        }
+    }
+
     pub fn byte_len(&self) -> Option<u64> {
         self.stream.byte_len()
     }
@@ -313,7 +356,8 @@ impl Read for Reader {
                 // Keep the contiguous head for demuxers that seek back to the file header.
                 if pos == self.prefix.len() as u64 && self.prefix.len() < PREFIX {
                     let n = count.min(PREFIX - self.prefix.len());
-                    self.prefix.extend_from_slice(&out[..n]);
+                    std::sync::Arc::make_mut(&mut self.prefix).extend_from_slice(&out[..n]);
+                    self.share_prefix();
                 }
                 self.writer = self
                     .writer

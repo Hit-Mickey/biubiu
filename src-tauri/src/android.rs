@@ -13,6 +13,8 @@ use tauri::{
 
 use crate::{audio_engine::NativeAudioStateSnapshot, state::AppState};
 
+pub(crate) mod status_lyrics;
+
 static PLUGIN: OnceLock<PluginHandle<Wry>> = OnceLock::new();
 static APP: OnceLock<AppHandle> = OnceLock::new();
 pub static BINARY_DIR: OnceLock<std::path::PathBuf> = OnceLock::new();
@@ -121,31 +123,64 @@ pub async fn android_status_lyrics_permission(request: bool) -> Result<bool, Str
 
 #[tauri::command]
 pub async fn android_status_lyrics(payload: Value) -> Result<(), String> {
-    call("statusLyrics", payload).await
+    let style = match payload["kind"].as_str() {
+        Some("style") => Some(Some(
+            payload["style"]["hideTranslation"]
+                .as_bool()
+                .unwrap_or(false),
+        )),
+        Some("disable") => Some(None),
+        _ => None,
+    };
+    call::<()>("statusLyrics", payload).await?;
+    if let Some(value) = style {
+        status_lyrics::configure(value);
+    }
+    Ok(())
 }
 
 pub fn sync_media(s: &NativeAudioStateSnapshot, mix: bool, buffering: bool) {
+    use axum::body::Bytes;
+    use base64::{engine::general_purpose::STANDARD, Engine};
     // MediaSession updates are complete snapshots. Keep only the latest while
     // Android's UI thread is busy. User controls still go directly to the engine.
-    static MEDIA: OnceLock<tokio::sync::watch::Sender<Value>> = OnceLock::new();
+    static MEDIA: OnceLock<tokio::sync::watch::Sender<(Value, Bytes)>> = OnceLock::new();
     let events = MEDIA.get_or_init(|| {
-        let (tx, mut rx) = tokio::sync::watch::channel(Value::Null);
+        let (tx, mut rx) = tokio::sync::watch::channel((Value::Null, Bytes::new()));
         tauri::async_runtime::spawn(async move {
+            let mut sent_artwork = 0;
             while rx.changed().await.is_ok() {
-                let payload = rx.borrow_and_update().clone();
-                if let Err(err) = call::<()>("syncMedia", payload).await {
-                    eprintln!("[android] syncMedia: {err}");
+                let (mut payload, image) = rx.borrow_and_update().clone();
+                let key = payload["artworkKey"].as_u64().unwrap_or_default();
+                // Do not transmit even the thumbnail on clock corrections or seeks.
+                if key != sent_artwork && !image.is_empty() {
+                    payload["artwork"] = Value::String(STANDARD.encode(&image));
+                }
+                let playing = payload["playing"].as_bool().unwrap_or(false);
+                let id = payload["playId"]
+                    .as_str()
+                    .filter(|_| playing)
+                    .map(str::to_owned);
+                match call::<()>("syncMedia", payload).await {
+                    Ok(()) => {
+                        sent_artwork = key;
+                        status_lyrics::playing(id);
+                    }
+                    Err(err) => eprintln!("[android] syncMedia: {err}"),
                 }
             }
         });
         tx
     });
-    let _ = events.send(
+    let tags = s.file_tags.as_ref();
+    let _ = events.send((
         json!({"playing":s.is_playing || s.is_loading, "buffering":buffering || s.is_loading,
         "title":s.title, "artist":s.artist, "mixWithOtherApps":mix,
+        "album":tags.and_then(|t| t.album.as_deref()), "artworkKey":tags.map_or(0, |t| t.generation),
         "playId":s.play_id, "timeline":s.timeline, "duration":s.duration, "position":s.current_time,
         "rate":s.rate, "hasTrack":!s.src.is_empty()}),
-    );
+        tags.map(|t| t.thumbnail.clone()).unwrap_or_default(),
+    ));
 }
 
 pub fn secret(operation: &str, value: &str) -> Result<String, String> {

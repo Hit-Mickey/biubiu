@@ -43,6 +43,9 @@ describe("WebDAV shared helpers and media URL rewriting", () => {
   test("rewrites biu-webdav URLs to loopback HTTP endpoints under Tauri runtime", () => {
     window.__TAURI_INTERNALS__ = {};
     setMediaServerConfig("http://127.0.0.1:45678/", "secret+token");
+    expect(resolveMediaUrl("biu-local://cover/track-2", 128)).toBe(
+      "http://127.0.0.1:45678/local/cover/track-2?token=secret%2Btoken&edge=128",
+    );
     expect(resolveMediaUrl(webDavMediaUrl("cover", "list-1", "track-2"))).toBe(
       "http://127.0.0.1:45678/webdav/cover/list-1/track-2?token=secret%2Btoken",
     );

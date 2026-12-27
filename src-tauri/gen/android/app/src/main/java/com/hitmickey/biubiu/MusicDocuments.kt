@@ -124,16 +124,33 @@ internal class MusicDocuments(private val context: Context) {
         return audioFile && DocumentsContract.deleteDocument(resolver, uri)
     }
     fun lyrics(uri: Uri): List<String> {
-        var name: String? = null
-        val siblings = mutableListOf<Entry>()
-        forEachEntry(tree(uri)) { item ->
-            if (item.uri == uri) name = item.name
-            if (item.name.endsWith(".spl", true) || item.name.endsWith(".lrc", true)) siblings.add(item)
-        }
-        val stem = name?.substringBeforeLast('.') ?: return emptyList()
-        return listOf("spl", "lrc").mapNotNull { ext ->
-            siblings.firstOrNull { it.name.equals("$stem.$ext", ignoreCase = true) }?.uri?.toString()
-        }
+        val root = tree(uri)
+        val children = DocumentsContract.buildChildDocumentsUriUsingTree(root, DocumentsContract.getTreeDocumentId(root))
+        // Keep only the two matching document IDs, even for a directory with thousands of lyrics.
+        return resolver.query(children, arrayOf(Doc.COLUMN_DOCUMENT_ID, Doc.COLUMN_DISPLAY_NAME),
+            null, null, null)?.use { cursor ->
+            val target = DocumentsContract.getDocumentId(uri)
+            var stem: String? = null
+            while (cursor.moveToNext()) {
+                if (cursor.getString(0) == target) {
+                    stem = cursor.getString(1)?.substringBeforeLast('.')
+                    break
+                }
+            }
+            if (stem == null) return emptyList()
+            val spl = "$stem.spl"
+            val lrc = "$stem.lrc"
+            var splId: String? = null
+            var lrcId: String? = null
+            cursor.moveToPosition(-1)
+            while (cursor.moveToNext()) {
+                val name = cursor.getString(1)
+                if (splId == null && spl.equals(name, true)) splId = cursor.getString(0)
+                if (lrcId == null && lrc.equals(name, true)) lrcId = cursor.getString(0)
+                if (splId != null && lrcId != null) break
+            }
+            listOfNotNull(splId, lrcId).map { DocumentsContract.buildDocumentUriUsingTree(root, it).toString() }
+        }.orEmpty()
     }
     fun publish(file: File, directory: String?): String {
         require(file.canonicalFile.toPath().startsWith(File(context.filesDir, "downloads").canonicalFile.toPath())) { "无法读取应用的下载暂存文件" }

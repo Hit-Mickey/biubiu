@@ -3,6 +3,7 @@ package com.hitmickey.biubiu
 import android.app.*
 import android.content.*
 import android.content.res.Configuration
+import android.graphics.Bitmap
 import android.graphics.drawable.Icon
 import android.media.*
 import android.media.session.MediaSession
@@ -23,8 +24,23 @@ class PlaybackService : Service() {
         private const val ID = 12
         private var current: PlaybackService? = null
         private var snapshot = JSONObject()
+        private var artwork: Bitmap? = null
+        internal fun setArtwork(key: Long, bitmap: Bitmap) {
+            if (key == 0L || snapshot.optLong("artworkKey") != key) return
+            artwork = bitmap
+            current?.sync()
+        }
         private val lyrics = StatusLyricsState()
+        internal fun nativeLyrics(id: String, track: StatusLyricTrack?, offset: Long, hideTranslation: Boolean) {
+            if (!lyrics.enabled || snapshot.optString("playId") != id ||
+                lyrics.hideTranslation != hideTranslation) return
+            lyrics.track = track
+            lyrics.offset = offset
+            current?.syncLyrics()
+        }
         fun updateLyrics(args: JSONObject) {
+            if (args.optString("kind") == "offset" && args.has("id") &&
+                args.optString("id") != snapshot.optString("playId")) return
             lyrics.update(args)
             current?.syncLyrics()
         }
@@ -35,10 +51,17 @@ class PlaybackService : Service() {
         fun update(context: Context, state: JSONObject) {
             val previous = snapshot
             snapshot = state
+            val artworkChanged = previous.optLong("artworkKey") != state.optLong("artworkKey")
+            if (artworkChanged) artwork = null
+            if (previous.optString("playId") != state.optString("playId") &&
+                lyrics.track?.id == previous.optString("playId")) {
+                lyrics.track = null
+                lyrics.offset = 0L
+            }
             val service = current
             if (service == null) {
                 if (state.optBoolean("playing")) context.startForegroundService(Intent(context, PlaybackService::class.java))
-            } else if (service.inForeground && previous.optBoolean("playing") && state.optBoolean("playing") &&
+            } else if (!artworkChanged && service.inForeground && previous.optBoolean("playing") && state.optBoolean("playing") &&
                 previous.optString("playId") == state.optString("playId") &&
                 previous.optString("title") == state.optString("title") &&
                 previous.optString("artist") == state.optString("artist") &&
@@ -152,14 +175,22 @@ class PlaybackService : Service() {
         val hasTrack = snapshot.optBoolean("hasTrack")
         val title = snapshot.optString("title", "BiuBiu")
         val artist = snapshot.optString("artist", "")
+        val picture = artwork
         session.setMetadata(MediaMetadata.Builder().putString(MediaMetadata.METADATA_KEY_TITLE,title)
             .putString(MediaMetadata.METADATA_KEY_ARTIST,artist)
-            .putString(MediaMetadata.METADATA_KEY_DISPLAY_ICON_URI, mediaArtworkUri)
-            .putString(MediaMetadata.METADATA_KEY_ART_URI, mediaArtworkUri)
+            .apply {
+                if (!snapshot.isNull("album")) putString(MediaMetadata.METADATA_KEY_ALBUM, snapshot.getString("album"))
+                if (picture != null) {
+                    putBitmap(MediaMetadata.METADATA_KEY_ALBUM_ART, picture)
+                } else {
+                    putString(MediaMetadata.METADATA_KEY_DISPLAY_ICON_URI, mediaArtworkUri)
+                    putString(MediaMetadata.METADATA_KEY_ART_URI, mediaArtworkUri)
+                }
+            }
             .putLong(MediaMetadata.METADATA_KEY_DURATION,(snapshot.optDouble("duration",0.0)*1000).toLong()).build())
         syncPosition()
         val notification = Notification.Builder(this, CHANNEL)
-            .setSmallIcon(R.drawable.ic_playback).setLargeIcon(notificationArtwork)
+            .setSmallIcon(R.drawable.ic_playback).setLargeIcon(picture?.let { Icon.createWithBitmap(it) } ?: notificationArtwork)
             .setColor(0xff1088ff.toInt()).setContentTitle(title).setContentText(artist)
             .setContentIntent(launchIntent()).setOnlyAlertOnce(true).setShowWhen(false)
             .addAction(action(4, android.R.drawable.ic_media_previous, "上一首"))

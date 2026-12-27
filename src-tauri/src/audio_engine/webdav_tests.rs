@@ -28,6 +28,214 @@ fn webdav_engine(root: &std::path::Path, url: &str, size: usize) -> Arc<AudioEng
     AudioEngineHandle::new(http, dav, db)
 }
 
+fn tagged_flac() -> Vec<u8> {
+    let mut data = b"fLaC\x00\x00\x00\x22".to_vec();
+    data.extend([0; 34]);
+    let comments = [
+        "LYRICS=[00:00.00]Sample",
+        "TITLE=Embedded",
+        "ARTIST=Artist",
+        "ALBUM=Album",
+    ];
+    let mut block = 0u32.to_le_bytes().to_vec();
+    block.extend((comments.len() as u32).to_le_bytes());
+    for comment in comments {
+        block.extend((comment.len() as u32).to_le_bytes());
+        block.extend(comment.as_bytes());
+    }
+    data.extend([4, 0, 0, block.len() as u8]);
+    data.extend(block);
+    let png = include_bytes!("../../icons/32x32.png");
+    let mut image = 3u32.to_be_bytes().to_vec();
+    image.extend(9u32.to_be_bytes());
+    image.extend(b"image/png");
+    for field in [0, 32, 32, 32, 0, png.len() as u32] {
+        image.extend(field.to_be_bytes());
+    }
+    image.extend(png);
+    data.push(0x86);
+    data.extend(&(image.len() as u32).to_be_bytes()[1..]);
+    data.extend(image);
+    data
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn automatic_handoff_reuses_webdav_audio_prefix_for_lyrics_and_artwork() {
+    let data = Bytes::from(tagged_flac());
+    let size = data.len();
+    let (requests, seen) = mpsc::channel();
+    let router = Router::new().route(
+        "/test.wav",
+        get(move |headers: HeaderMap| {
+            requests.send(headers["range"].clone()).unwrap();
+            let data = data.clone();
+            async move {
+                (
+                    StatusCode::PARTIAL_CONTENT,
+                    [("content-range", format!("bytes 0-{}/{size}", size - 1))],
+                    data,
+                )
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let root = tempfile::tempdir().unwrap();
+    let engine = webdav_engine(root.path(), &url, size);
+    let track: NativeQueueTrack = serde_json::from_value(serde_json::json!({
+        "id":"id","title":"remote","type":"audio","source":"webdav","webDavListId":"list"
+    }))
+    .unwrap();
+    let tx = engine.prepare_lyrics(Some(&track));
+    engine.prepare_track(Some(track), tx);
+    engine.lyrics.retain_track(Some("id"));
+    let (_, lyrics) = engine
+        .lyrics
+        .read(
+            "id",
+            crate::lyrics::LyricSource::WebDav("list".into()),
+            async { panic!("the player must reuse the native result") },
+        )
+        .await
+        .unwrap();
+    assert_eq!(lyrics, Some(serde_json::json!("[00:00.00]Sample")));
+    let src = "biu-webdav://audio/list/id";
+    let mut lease = engine.webdav.playback.claim(src);
+    let prefix = lease.tag_prefix();
+    let _input = open_media_source(&engine, src, &mut lease).unwrap();
+    let (remote, _) = engine
+        .webdav
+        .playback_tags("list", "id", prefix, 12.5)
+        .await
+        .unwrap();
+    assert_eq!(remote.title, "Embedded");
+    assert_eq!(remote.artist.as_deref(), Some("Artist"));
+    assert_eq!(remote.album.as_deref(), Some("Album"));
+    assert_eq!(remote.duration, Some(12.5));
+    assert!(remote.has_cover);
+    let (mime, image) = engine
+        .webdav
+        .get_track_cover("list", "id", None)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(mime, "image/png");
+    assert_eq!(image.as_ref(), include_bytes!("../../icons/32x32.png"));
+    assert_eq!(seen.try_iter().count(), 1);
+    server.abort();
+}
+
+#[tokio::test]
+async fn local_handoff_reads_embedded_lyrics_and_prefers_sidecars() {
+    let root = tempfile::tempdir().unwrap();
+    let engine = webdav_engine(root.path(), "http://127.0.0.1/", 1);
+    engine
+        .storage
+        .write_json(
+            "app-settings",
+            &serde_json::json!({"appSettings":{"localMusicDirs":[root.path()]}}),
+        )
+        .unwrap();
+    let path = root.path().join("local.flac");
+    std::fs::write(&path, tagged_flac()).unwrap();
+    let tags = crate::webdav::metadata::playback_file(std::fs::File::open(&path).unwrap()).unwrap();
+    assert_eq!(tags.title.as_deref(), Some("Embedded"));
+    assert_eq!(tags.artist.as_deref(), Some("Artist"));
+    assert_eq!(tags.album.as_deref(), Some("Album"));
+    assert_eq!(
+        tags.cover.unwrap().1.as_ref(),
+        include_bytes!("../../icons/32x32.png")
+    );
+    let url = url::Url::from_file_path(&path).unwrap().to_string();
+    let track: NativeQueueTrack = serde_json::from_value(serde_json::json!({
+        "id":"local","title":"test","type":"audio","source":"local","audioUrl":url
+    }))
+    .unwrap();
+    for expected in ["[00:00.00]Sample", "[00:00.00]Sidecar"] {
+        assert!(engine.prepare_lyrics(Some(&track)).is_none());
+        engine.lyrics.retain_track(Some("local"));
+        let (_, lyrics) = engine
+            .lyrics
+            .read(
+                "local",
+                crate::lyrics::LyricSource::Local(url.clone()),
+                async { panic!("should not read the local file twice") },
+            )
+            .await
+            .unwrap();
+        assert_eq!(lyrics, Some(serde_json::json!(expected)));
+        engine.lyrics.retain_track(None);
+        std::fs::write(path.with_extension("lrc"), "[00:00.00]Sidecar").unwrap();
+    }
+}
+
+#[tokio::test]
+async fn local_playback_publishes_once_without_a_webview_or_lyrics_window() {
+    let root = tempfile::tempdir().unwrap();
+    let engine = webdav_engine(root.path(), "http://127.0.0.1/", 1);
+    let path = root.path().join("art.flac");
+    std::fs::write(&path, tagged_flac()).unwrap();
+    let dir = root.path().to_str().unwrap();
+    engine
+        .storage
+        .write_json(
+            "app-settings",
+            &serde_json::json!({
+                "appSettings": { "localMusicDirs": [dir] }
+            }),
+        )
+        .unwrap();
+    // A saved queue may be ready before a local scan or the WebView.
+    let id = "local";
+    let src = url::Url::from_file_path(&path).unwrap().to_string();
+    *engine.current_src.write() = src.clone();
+    let (tx, rx) = mpsc::channel();
+    *engine.smtc_tx.lock() = Some(tx);
+    engine.load_file_tags(0, None, tokio_util::sync::CancellationToken::new());
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    engine.sync_queue(
+        serde_json::from_value(serde_json::json!({
+            "list":[{"id":id,"type":"audio","source":"local","audioUrl":src,"title":"filename"}],
+            "playId":id,"playMode":PLAY_MODE_SEQUENCE,"shouldKeepPagesOrderInRandomPlayMode":true
+        }))
+        .unwrap(),
+    );
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while engine.get_state().file_tags.is_none() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let state = engine.get_state();
+    assert_eq!(state.title.as_deref(), Some("Embedded"));
+    assert_eq!(state.artist.as_deref(), Some("Artist"));
+    assert_eq!(state.cover, Some(format!("biu-local://cover/{id}")));
+    let key = state
+        .file_tags
+        .as_ref()
+        .unwrap()
+        .artwork_key
+        .unwrap()
+        .to_string();
+    assert!(rx
+        .try_iter()
+        .any(|event| matches!(event, SmtcUpdate::Metadata { album: Some(a), .. } if a == "Album")));
+    let jpeg = engine.system_artwork(&key).unwrap();
+    assert!(jpeg.starts_with(&[0xff, 0xd8]));
+    assert_eq!(engine.local_playback_cover(id, Some(256)).unwrap().1, jpeg);
+    assert_eq!(
+        engine.local_playback_cover(id, None).unwrap().0,
+        "image/png"
+    );
+    assert!(engine.system_artwork("wrong").is_none());
+    let json = serde_json::to_string(&state).unwrap();
+    assert!(!json.contains(&key) && json.len() < 1500);
+    engine.stop();
+    assert!(engine.system_artwork(&key).is_none());
+}
+
 #[test]
 fn pause_and_stale_eof_cannot_advance_the_background_queue() {
     let root = tempfile::tempdir().unwrap();
@@ -116,6 +324,9 @@ async fn mpv_background_handoff_keeps_prefetch_and_playback_until_queue_end() {
         assert!(!rx.try_iter().any(|event| matches!(event, SmtcUpdate::Stopped)));
         allow.notify_one();
         wait_for(|s| s.is_playing && s.current_time > 0.);
+        wait_for(|s| s.file_tags.as_ref().is_some_and(|tags| {
+            tags.id == "id" && tags.web_dav_list_id.as_deref() == Some("list")
+        }));
         assert!(seen.try_recv().is_err(), "prefetch was discarded during handoff");
         wait_for(|s| !s.is_loading && !s.is_playing && s.current_time == 0.);
         assert_eq!(engine.get_state().play_id.as_deref(), Some("id"));

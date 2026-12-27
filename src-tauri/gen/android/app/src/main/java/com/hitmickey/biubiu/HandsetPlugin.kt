@@ -3,6 +3,7 @@ package com.hitmickey.biubiu
 import android.app.Activity
 import android.content.Intent
 import android.graphics.Color
+import android.graphics.BitmapFactory
 import android.net.Uri
 import android.provider.DocumentsContract
 import android.provider.Settings
@@ -10,7 +11,6 @@ import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
 import android.util.Base64
 import android.webkit.MimeTypeMap
-import androidx.appcompat.app.AppCompatActivity
 import androidx.activity.result.ActivityResult
 import androidx.core.content.FileProvider
 import androidx.core.graphics.ColorUtils
@@ -22,6 +22,9 @@ import app.tauri.plugin.Invoke
 import app.tauri.plugin.Plugin
 import java.io.File
 import java.security.KeyStore
+import java.util.concurrent.LinkedBlockingQueue
+import java.util.concurrent.ThreadPoolExecutor
+import java.util.concurrent.TimeUnit
 import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
@@ -29,8 +32,19 @@ import javax.crypto.spec.GCMParameterSpec
 
 @TauriPlugin
 class HandsetPlugin(private val host: Activity) : Plugin(host) {
-    private val io = java.util.concurrent.Executors.newSingleThreadExecutor()
-    private val docs = MusicDocuments(host)
+    // The player and plugin can outlive an Activity. Keep these workers independent
+    // of the window and let their threads exit on idle, ready to restart on demand.
+    private companion object {
+        fun worker(name: String) = ThreadPoolExecutor(
+            1, 1, 20L, TimeUnit.SECONDS, LinkedBlockingQueue<Runnable>(),
+            { task -> Thread(task, name) }
+        ).apply { allowCoreThreadTimeOut(true) }
+
+        val io = worker("biubiu-documents")
+        // Reading a library must not delay the current track's lyrics or cover.
+        val playback = worker("biubiu-playback-tags")
+    }
+    private val docs = MusicDocuments(host.applicationContext)
 
     private fun result(invoke: Invoke, work: () -> Any?) {
         try {
@@ -73,7 +87,7 @@ class HandsetPlugin(private val host: Activity) : Plugin(host) {
     @Command fun directoryNames(i: Invoke) = io.execute { result(i) { docs.directoryNames(i.getArgs().getJSONArray("uris")) } }
     @Command fun scan(i: Invoke) = io.execute { result(i) { docs.scan(i.getArgs().getJSONArray("dirs"), i.getArgs().optJSONArray("ids")) } }
     @Command fun openDocument(i: Invoke) = result(i) { docs.fd(Uri.parse(i.getArgs().getString("uri"))) }
-    @Command fun documentLyrics(i: Invoke) = io.execute { result(i) { docs.lyrics(Uri.parse(i.getArgs().getString("uri"))) } }
+    @Command fun documentLyrics(i: Invoke) = playback.execute { result(i) { docs.lyrics(Uri.parse(i.getArgs().getString("uri"))) } }
     @Command fun deleteDocument(i: Invoke) = io.execute { result(i) { docs.delete(Uri.parse(i.getArgs().getString("uri")), i.getArgs().getJSONArray("dirs")) } }
     @Command fun publishDownload(i: Invoke) = io.execute { result(i) { docs.publish(File(i.getArgs().getString("path")), i.getArgs().optString("directory")) } }
     @Command fun binaryDir(i: Invoke) = result(i) { host.applicationInfo.nativeLibraryDir }
@@ -147,6 +161,34 @@ class HandsetPlugin(private val host: Activity) : Plugin(host) {
     }
 
     @Command fun statusLyrics(i: Invoke) = ui(i) { PlaybackService.updateLyrics(i.getArgs()) }
-    @Command fun syncMedia(i: Invoke) = ui(i) { PlaybackService.update(host, i.getArgs()) }
-    override fun onDestroy(activity: AppCompatActivity) { io.shutdown(); super.onDestroy(activity) }
+    @Command fun nativeStatusLyrics(i: Invoke) = playback.execute {
+        try {
+            val args = i.getArgs()
+            val id = args.getString("id")
+            val hide = args.getBoolean("hideTranslation")
+            val offset = args.optLong("offset")
+            val track = StatusLyricsParser.parse(id, args.optString("lyrics"), args.optString("translation"), hide)
+            ui(i) { PlaybackService.nativeLyrics(id, track, offset, hide) }
+        } catch (e: Exception) {
+            i.reject(e.message ?: "解析状态栏歌词失败")
+        }
+    }
+    @Command fun syncMedia(i: Invoke) = ui(i) {
+        val state = i.getArgs()
+        val encoded = state.remove("artwork") as? String
+        PlaybackService.update(host.applicationContext, state)
+        if (encoded != null) {
+            val key = state.optLong("artworkKey")
+            playback.execute {
+                val bitmap = runCatching {
+                    val bytes = Base64.decode(encoded, Base64.DEFAULT)
+                    val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                    BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
+                    if (bounds.outWidth !in 1..256 || bounds.outHeight !in 1..256) return@execute
+                    BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
+                }.getOrNull() ?: return@execute
+                host.runOnUiThread { PlaybackService.setArtwork(key, bitmap) }
+            }
+        }
+    }
 }

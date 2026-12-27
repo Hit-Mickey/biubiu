@@ -41,6 +41,7 @@ describe("Android status lyrics", () => {
   });
 
   afterEach(() => {
+    vi.useRealTimers();
     vi.unstubAllGlobals();
     localStorage.clear();
   });
@@ -91,6 +92,122 @@ describe("Android status lyrics", () => {
     });
     expect(useStatusLyrics.getState().enabled).toBe(false);
     expect(api).not.toHaveBeenCalledWith("android_status_lyrics_permission", { request: true });
+    await act(async () => root.unmount());
+  });
+
+  it("ignores a failed permission check and a stale result from before an app switch", async () => {
+    useStatusLyrics.setState({ enabled: true });
+    const root = createRoot(document.createElement("div"));
+    api.mockRejectedValueOnce(new Error("bridge not ready"));
+    await act(async () => root.render(<StatusLyricsOutput id="one" lyrics={trackLyrics()} inPlayer={false} />));
+    expect(useStatusLyrics.getState().enabled).toBe(true);
+    let resolveOld!: (allowed: boolean) => void;
+    api.mockReturnValueOnce(new Promise<boolean>(resolve => (resolveOld = resolve)));
+    await act(async () => {
+      document.dispatchEvent(new Event("visibilitychange"));
+      document.dispatchEvent(new Event("visibilitychange"));
+      resolveOld(false);
+    });
+    expect(useStatusLyrics.getState().enabled).toBe(true);
+    await act(async () => root.unmount());
+  });
+
+  it("keeps current cues through a reload but clears them when the sheet is really empty", async () => {
+    const root = createRoot(document.createElement("div"));
+    const lyrics = trackLyrics();
+    await act(async () => root.render(<StatusLyricsOutput id="one" lyrics={lyrics} inPlayer={false} />));
+    const before = payloads();
+    await act(async () =>
+      root.render(<StatusLyricsOutput id="one" lyrics={{ ...lyrics, isLoading: true }} inPlayer={false} />),
+    );
+    expect(payloads()).toEqual(before);
+    await act(async () =>
+      root.render(
+        <StatusLyricsOutput
+          id="one"
+          lyrics={{ ...lyrics, getSheet: () => ({ ...sheet, lines: [] }) }}
+          inPlayer={false}
+        />,
+      ),
+    );
+    expect(payloads().at(-1)).toEqual({ kind: "track", id: "one", rows: [] });
+    await act(async () => root.unmount());
+  });
+
+  it("retries a transient update, replaces stale data and cancels retries on exit", async () => {
+    vi.useFakeTimers();
+    useStatusLyrics.setState({ enabled: true });
+    const root = createRoot(document.createElement("div"));
+    const lyrics = trackLyrics();
+    const render = (offset: number) =>
+      act(async () => root.render(<StatusLyricsOutput id="one" lyrics={{ ...lyrics, offset }} inPlayer={false} />));
+    await render(0);
+    api.mockRejectedValueOnce(new Error("temporarily offline"));
+    await render(100);
+    await vi.advanceTimersByTimeAsync(300);
+    expect(payloads().slice(-2)).toEqual([
+      { kind: "offset", offset: 100 },
+      { kind: "offset", offset: 100 },
+    ]);
+    expect(useStatusLyrics.getState().enabled).toBe(true);
+    api.mockRejectedValueOnce(new Error("temporarily offline"));
+    await render(200);
+    await render(300);
+    await vi.advanceTimersByTimeAsync(3000);
+    expect(payloads().slice(-2)).toEqual([
+      { kind: "offset", offset: 200 },
+      { kind: "offset", offset: 300 },
+    ]);
+    api.mockRejectedValueOnce(new Error("temporarily offline"));
+    await render(400);
+    await act(async () => root.unmount());
+    await vi.advanceTimersByTimeAsync(3000);
+    expect(payloads().at(-1)).toEqual({ kind: "disable" });
+  });
+
+  it("bounds retries while the bridge is down and resumes the pending update on return", async () => {
+    vi.useFakeTimers();
+    useStatusLyrics.setState({ enabled: true });
+    const root = createRoot(document.createElement("div"));
+    const lyrics = trackLyrics();
+    await act(async () => root.render(<StatusLyricsOutput id="one" lyrics={lyrics} inPlayer={false} />));
+    api.mockRejectedValue(new Error("bridge unavailable"));
+    await act(async () => root.render(<StatusLyricsOutput id="two" lyrics={lyrics} inPlayer={false} />));
+    const before = payloads().length;
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(payloads()).toHaveLength(before + 3);
+    expect(useStatusLyrics.getState().enabled).toBe(true);
+    api.mockResolvedValue(true);
+    await act(async () => {
+      document.dispatchEvent(new Event("visibilitychange"));
+    });
+    expect(payloads()).toHaveLength(before + 4);
+    expect(payloads().at(-1)).toEqual({ kind: "track", id: "two", rows: statusLyricsSheet(sheet.lines, false) });
+    await act(async () => root.unmount());
+  });
+
+  it("leaves file tracks to the service when the WebView wakes up and keeps live offset edits scoped", async () => {
+    const root = createRoot(document.createElement("div"));
+    const lyrics = trackLyrics();
+    await act(async () =>
+      root.render(
+        <StatusLyricsOutput
+          nativeTrack
+          id="one"
+          lyrics={{ ...lyrics, isLoading: true, hasCache: false }}
+          inPlayer={false}
+        />,
+      ),
+    );
+    await act(async () =>
+      root.render(<StatusLyricsOutput nativeTrack id="two" lyrics={{ ...lyrics, offset: 150 }} inPlayer />),
+    );
+    expect(lyrics.getSheet).not.toHaveBeenCalled();
+    expect(payloads()).not.toContainEqual(expect.objectContaining({ kind: "track" }));
+    expect(payloads()).not.toContainEqual({ kind: "offset", id: "one", offset: 0 });
+    expect(payloads()).toContainEqual({ kind: "offset", id: "two", offset: 150 });
+    await act(async () => root.render(<StatusLyricsOutput id="online" lyrics={lyrics} inPlayer={false} />));
+    expect(payloads()).toContainEqual({ kind: "track", id: "online", rows: statusLyricsSheet(sheet.lines, false) });
     await act(async () => root.unmount());
   });
 

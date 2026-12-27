@@ -48,6 +48,13 @@ export function resolveMediaUrl(url?: string, coverEdge?: 128 | 256): string | u
     return "https:" + url.slice(5);
   }
 
+  const local = /^biu-local:\/\/cover\/([\w-]+)$/.exec(url);
+  if (local) {
+    const { base, token } = getMediaServerConfig();
+    if (!base || !token) return;
+    const edge = coverEdge ? `&edge=${coverEdge}` : "";
+    return `${base}/local/cover/${local[1]}?token=${encodeURIComponent(token)}${edge}`;
+  }
   const prefix = `${webDavScheme}://`;
   if (url.startsWith(prefix)) {
     const { base, token } = getMediaServerConfig();

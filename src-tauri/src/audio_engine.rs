@@ -1,3 +1,4 @@
+mod file_tags;
 mod media_clock;
 #[cfg(all(test, desktop))]
 mod webdav_tests;
@@ -20,6 +21,7 @@ use crate::mpv;
 use crate::storage::StorageManager;
 use crate::webdav::library::{track_version, WebDavManager};
 use crate::webdav::playback::Lease;
+use file_tags::FileTags;
 use media_clock::MediaClock;
 
 const PLAY_MODE_SEQUENCE: u8 = 1;
@@ -63,6 +65,8 @@ pub struct NativeAudioStateSnapshot {
     pub artist: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cover: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) file_tags: Option<FileTags>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub play_mode: Option<u8>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -320,6 +324,8 @@ pub struct AudioEngineHandle {
     storage: Arc<StorageManager>,
     current_src: RwLock<String>,
     metadata: RwLock<NativeTrackMetadata>,
+    file_tags: RwLock<Option<FileTags>>,
+    queue_changed: tokio::sync::Notify,
     queue: RwLock<NativeQueueSnapshot>,
     next_prepared: AtomicBool,
     app_handle: RwLock<Option<AppHandle>>,
@@ -334,6 +340,7 @@ enum SmtcUpdate {
     Metadata {
         title: String,
         artist: Option<String>,
+        album: Option<String>,
         cover: Option<String>,
         duration_secs: Option<f64>,
     },
@@ -374,6 +381,8 @@ impl AudioEngineHandle {
             storage,
             current_src: RwLock::new(String::new()),
             metadata: RwLock::new(NativeTrackMetadata::default()),
+            file_tags: RwLock::new(None),
+            queue_changed: tokio::sync::Notify::new(),
             queue: RwLock::new(NativeQueueSnapshot::default()),
             next_prepared: AtomicBool::new(false),
             app_handle: RwLock::new(None),
@@ -487,13 +496,14 @@ impl AudioEngineHandle {
                         SmtcUpdate::Metadata {
                             title,
                             artist,
+                            album,
                             cover,
                             duration_secs,
                         } => {
                             let _ = controls.set_metadata(souvlaki::MediaMetadata {
                                 title: Some(&title),
                                 artist: artist.as_deref(),
-                                album: None,
+                                album: album.as_deref(),
                                 cover_url: cover.as_deref(),
                                 duration: duration_secs
                                     .filter(|d| d.is_finite() && *d > 0.0)
@@ -531,9 +541,16 @@ impl AudioEngineHandle {
         let timeline = self.core.timeline.load(Ordering::SeqCst);
         let current_time = self.core.current_secs();
         let engine_dur = self.core.duration_secs();
+        let generation = self.core.generation.load(Ordering::SeqCst);
         drop(active);
         let meta = self.metadata.read().clone();
         let q = self.queue.read();
+        let file_tags = self
+            .file_tags
+            .read()
+            .as_ref()
+            .filter(|t| t.generation == generation && q.play_id.as_ref() == Some(&t.id))
+            .cloned();
         let cur_item = q
             .play_id
             .as_deref()
@@ -572,9 +589,10 @@ impl AudioEngineHandle {
             next_id: q.next_id.clone(),
             queue_ready: q.list.is_some(),
             random_offset: q.random_offset,
-            title,
-            artist,
-            cover,
+            title: file_tags.as_ref().and_then(|t| t.title.clone()).or(title),
+            artist: file_tags.as_ref().and_then(|t| t.artist.clone()).or(artist),
+            cover: file_tags.as_ref().map(|t| t.cover.clone()).unwrap_or(cover),
+            file_tags,
             play_mode: Some(q.play_mode),
             is_single: Some(q.tracks().len() == 1),
         }
@@ -677,11 +695,27 @@ impl AudioEngineHandle {
     fn update_metadata(&self, meta: NativeTrackMetadata) {
         #[cfg(desktop)]
         if let Some(tx) = self.smtc_tx.lock().as_ref() {
+            let active = self.file_tags.read();
+            let tags = active
+                .as_ref()
+                .filter(|t| Some(&t.id) == meta.play_id.as_ref());
+            let artwork = tags.and_then(|t| t.artwork_key).and_then(|key| {
+                let app = self.app_handle.read();
+                let state = app.as_ref()?.try_state::<Arc<crate::state::AppState>>()?;
+                Some(format!("{}/now-playing/{key}", state.media_base_url()))
+            });
             let _ = tx.send(SmtcUpdate::Metadata {
-                title: meta.title.clone().unwrap_or_else(|| "BiuBiu".into()),
-                artist: meta.artist.clone(),
-                cover: meta.cover.clone(),
-                duration_secs: meta.duration,
+                title: tags
+                    .and_then(|t| t.title.clone())
+                    .or_else(|| meta.title.clone())
+                    .unwrap_or_else(|| "BiuBiu".into()),
+                artist: tags
+                    .and_then(|t| t.artist.clone())
+                    .or_else(|| meta.artist.clone()),
+                album: tags.and_then(|t| t.album.clone()),
+                cover: artwork
+                    .or_else(|| meta.cover.clone().filter(|url| !url.starts_with("biu-"))),
+                duration_secs: tags.and_then(|t| t.duration).or(meta.duration),
             });
         }
         *self.metadata.write() = meta;
@@ -700,6 +734,7 @@ impl AudioEngineHandle {
             }
             self.set_loop(queue.play_mode == PLAY_MODE_SINGLE);
         }
+        self.queue_changed.notify_waiters();
         if clear {
             *self.metadata.write() = NativeTrackMetadata::default();
             let _ = self.storage.clear_json("playback-resume");
@@ -707,15 +742,19 @@ impl AudioEngineHandle {
         self.next_prepared.store(false, Ordering::Release);
         // Queue hydration restores the song and position without opening mpv.
         if self.current_src.read().is_empty() {
-            self.prepare_track(self.current_track());
+            self.prepare_track(self.current_track(), None);
         }
         self.emit_state();
     }
 
-    fn prepare_track(&self, track: Option<NativeQueueTrack>) {
+    fn prepare_track(
+        &self,
+        track: Option<NativeQueueTrack>,
+        lyrics: Option<crate::webdav::playback::PrefixLyrics>,
+    ) {
         if let Some(track) = track.filter(|t| t.source.as_deref() == Some("webdav")) {
             if let Some(list) = track.web_dav_list_id {
-                self.webdav.prefetch(&list, &track.id);
+                self.webdav.prefetch(&list, &track.id, lyrics);
                 return;
             }
         }
@@ -728,7 +767,44 @@ impl AudioEngineHandle {
             return;
         }
         let track = self.queue.write().upcoming().cloned();
-        self.prepare_track(track);
+        #[cfg(target_os = "android")]
+        let lyrics = if crate::android::status_lyrics::enabled() {
+            self.prepare_lyrics(track.as_ref())
+        } else {
+            None
+        };
+        #[cfg(not(target_os = "android"))]
+        let lyrics = None;
+        self.prepare_track(track, lyrics);
+    }
+
+    #[cfg(any(target_os = "android", test))]
+    fn prepare_lyrics(
+        &self,
+        track: Option<&NativeQueueTrack>,
+    ) -> Option<crate::webdav::playback::PrefixLyrics> {
+        use crate::lyrics::LyricSource;
+        let Some((track, source)) = track.and_then(|t| LyricSource::from_track(t).map(|s| (t, s)))
+        else {
+            self.lyrics.discard_next();
+            return None;
+        };
+        let (tx, rx) = tokio::sync::oneshot::channel::<Option<String>>();
+        let webdav = self.webdav.clone();
+        let storage = self.storage.clone();
+        let id = track.id.clone();
+        let remote = matches!(source, LyricSource::WebDav(_));
+        self.lyrics.prepare(id.clone(), source.clone(), async move {
+            if remote {
+                // A normal prefetch supplies the tag without another HTTP request.
+                // If playback claimed the stream early, fall back to the normal reader.
+                if let Ok(Ok(text)) = tokio::time::timeout(Duration::from_secs(5), rx).await {
+                    return Ok(text.map(serde_json::Value::String));
+                }
+            }
+            source.load(&id, &storage, &webdav).await
+        });
+        remote.then_some(tx)
     }
 
     pub fn set_volume(&self, volume: f32) {
@@ -754,6 +830,11 @@ impl AudioEngineHandle {
 
     pub fn set_loop(&self, looping: bool) {
         self.core.looping.store(looping, Ordering::Relaxed);
+    }
+
+    #[cfg(target_os = "android")]
+    pub(crate) fn is_current_track(&self, id: &str) -> bool {
+        self.queue.read().play_id.as_deref() == Some(id)
     }
 
     pub fn current_track(&self) -> Option<NativeQueueTrack> {
@@ -830,6 +911,7 @@ impl AudioEngineHandle {
         self.core.seek_target_ms.store(u64::MAX, Ordering::SeqCst);
         self.core.is_playing.store(continuing, Ordering::SeqCst);
         self.current_src.write().clear();
+        *self.file_tags.write() = None;
         self.webdav.playback.cancel_active();
         if !continuing {
             self.webdav.playback.discard();
@@ -891,12 +973,13 @@ impl AudioEngineHandle {
         }
 
         self.finish_play_report();
-        let (gen, lease) = {
+        let (gen, mut lease) = {
             let mut loaded = self.core.active.lock();
             *loaded = false;
             let gen = self.core.generation.fetch_add(1, Ordering::SeqCst) + 1;
             self.core.timeline.fetch_add(1, Ordering::SeqCst);
             *self.current_src.write() = src.clone();
+            *self.file_tags.write() = None;
             self.core
                 .position_ms
                 .store(millis(start_secs), Ordering::SeqCst);
@@ -907,6 +990,10 @@ impl AudioEngineHandle {
             (gen, self.webdav.playback.claim(&src))
         };
         drop(active);
+        let prefix = src
+            .starts_with("biu-webdav://audio/")
+            .then(|| lease.tag_prefix());
+        let cancel = lease.cancellation();
         if cfg!(target_os = "android") || src.starts_with("biu-webdav://audio/") {
             self.emit_state();
         }
@@ -951,6 +1038,11 @@ impl AudioEngineHandle {
                 self.core.is_playing.store(false, Ordering::SeqCst);
                 *loaded = false;
             }
+        }
+        // A pause can arrive between decoder readiness and the play response.
+        // Keep loading this file's tags until a stop or a different decoder cancels it.
+        if result.is_ok() {
+            self.load_file_tags(gen, prefix, cancel);
         }
         if *self.play_request.lock() != request {
             return Err("play interrupted".into());

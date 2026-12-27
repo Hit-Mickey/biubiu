@@ -56,7 +56,8 @@ function PlayerOverlays() {
   const showFullScreenLyrics = useFullScreenPlayerSettings(s => s.showLyrics);
   const track = usePlayList(s => s.getPlayItem());
   const statusLyrics = useStatusLyrics(s => android && s.enabled);
-  const lyrics = useTrackLyrics(track, statusLyrics || (fullScreen && showFullScreenLyrics));
+  const nativeLyrics = android && (track?.source === "local" || track?.source === "webdav");
+  const lyrics = useTrackLyrics(track, (statusLyrics && !nativeLyrics) || (fullScreen && showFullScreenLyrics));
   useEffect(() => {
     if (!android) return window.electron.onDesktopLyricsState(useDesktopLyrics.setState);
     void migrateMobileLyricsPreference().catch(error => log.warn("[lyrics] 读取双语歌词设置失败", error));
@@ -64,7 +65,9 @@ function PlayerOverlays() {
 
   return (
     <>
-      {statusLyrics && <StatusLyricsOutput id={track?.id} lyrics={lyrics} inPlayer={fullScreen} />}
+      {statusLyrics && (
+        <StatusLyricsOutput id={track?.id} lyrics={lyrics} inPlayer={fullScreen} nativeTrack={nativeLyrics} />
+      )}
       <LoadOnOpen isOpen={favorites} unmountAfterMs={0}>
         <FavoritesSelectModal key={favoritesId} />
       </LoadOnOpen>

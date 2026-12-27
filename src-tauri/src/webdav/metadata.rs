@@ -5,7 +5,7 @@ use axum::body::Bytes;
 use lofty::config::ParseOptions;
 use lofty::file::{AudioFile, TaggedFileExt};
 use lofty::probe::Probe;
-use lofty::tag::{Accessor, ItemKey};
+use lofty::tag::Accessor;
 use reqwest::header::{HeaderMap, HeaderValue};
 use reqwest::Method;
 use serde::{Deserialize, Serialize};
@@ -70,6 +70,7 @@ pub type Cover = (String, Bytes);
 #[derive(Clone, Copy, PartialEq)]
 pub enum TagPurpose {
     Metadata,
+    Playback,
     Cover,
     Lyrics,
 }
@@ -210,25 +211,53 @@ pub(crate) fn parse_tags_from_bytes(
     let Ok(probe) = Probe::new(cursor).guess_file_type() else {
         return (result, false);
     };
-    let options = ParseOptions::new().read_cover_art(purpose != TagPurpose::Lyrics);
+    let options = ParseOptions::new()
+        .read_properties(!matches!(
+            purpose,
+            TagPurpose::Playback | TagPurpose::Lyrics
+        ))
+        .read_cover_art(purpose != TagPurpose::Lyrics);
     let Ok(tagged) = probe.options(options).read() else {
         return (result, false);
     };
 
+    (extract_tags(tagged, purpose, result), true)
+}
+
+pub(crate) fn playback_file(file: std::fs::File) -> Option<ParsedAudioTags> {
+    let tagged = Probe::new(std::io::BufReader::new(file))
+        .options(
+            ParseOptions::new()
+                .read_properties(false)
+                .parsing_mode(lofty::config::ParsingMode::Relaxed),
+        )
+        .guess_file_type()
+        .ok()?
+        .read()
+        .ok()?;
+    Some(extract_tags(
+        tagged,
+        TagPurpose::Playback,
+        ParsedAudioTags::default(),
+    ))
+}
+
+fn extract_tags(
+    tagged: lofty::file::TaggedFile,
+    purpose: TagPurpose,
+    mut result: ParsedAudioTags,
+) -> ParsedAudioTags {
+    if purpose == TagPurpose::Lyrics {
+        result.lyrics = crate::local_music::lyrics_from_tags(tagged);
+        return result;
+    }
     let dur = tagged.properties().duration().as_secs_f64();
     if dur.is_finite() && dur > 0.0 {
         result.duration = Some((dur * 100.0).round() / 100.0);
     }
 
     if let Some(tag) = tagged.primary_tag().or_else(|| tagged.first_tag()) {
-        if purpose == TagPurpose::Lyrics {
-            result.lyrics = tag
-                .get_string(&ItemKey::Lyrics)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(|s| s.chars().take(MAX_LYRIC_LENGTH).collect());
-        }
-        if purpose == TagPurpose::Metadata {
+        if matches!(purpose, TagPurpose::Metadata | TagPurpose::Playback) {
             result.title = tag
                 .title()
                 .map(|s| s.trim().to_string())
@@ -247,13 +276,14 @@ pub(crate) fn parse_tags_from_bytes(
         }
     }
 
-    if purpose != TagPurpose::Lyrics {
-        if let Some(pic) = crate::artwork::front_cover(&tagged) {
-            let mime = pic.mime_type().map_or("image/jpeg", |m| m.as_str());
-            result.cover = Some((mime.to_string(), Bytes::copy_from_slice(pic.data())));
-        }
+    if let Some(pic) = crate::artwork::front_cover(&tagged) {
+        let mime = pic.mime_type().map_or("image/jpeg", |m| m.as_str());
+        result.cover = Some((mime.to_string(), Bytes::copy_from_slice(pic.data())));
     }
-    (result, true)
+    if purpose == TagPurpose::Playback {
+        result.lyrics = crate::local_music::lyrics_from_tags(tagged);
+    }
+    result
 }
 
 async fn fetch_probe_bytes(
