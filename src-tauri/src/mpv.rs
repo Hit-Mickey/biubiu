@@ -141,6 +141,7 @@ impl<T: Read + Seek + Send> ReadSeek for T {}
 pub struct Input {
     reader: Mutex<Box<dyn ReadSeek>>,
     length: Option<u64>,
+    webdav: bool,
     opened: AtomicBool,
     error: Mutex<Option<String>>,
 }
@@ -150,6 +151,7 @@ impl Input {
         Self {
             reader: Mutex::new(Box::new(reader)),
             length,
+            webdav: false,
             opened: AtomicBool::new(false),
             error: Mutex::new(None),
         }
@@ -157,6 +159,14 @@ impl Input {
     pub fn file(file: std::fs::File) -> Self {
         let length = file.metadata().ok().map(|m| m.len()).filter(|n| *n > 0);
         Self::new(file, length)
+    }
+
+    pub fn webdav(reader: crate::webdav::playback::Reader) -> Self {
+        let length = reader.byte_len();
+        Self {
+            webdav: true,
+            ..Self::new(reader, length)
+        }
     }
 }
 
@@ -276,9 +286,6 @@ impl Player {
             (c"audio-file-auto", c"no"),
             (c"access-references", c"no"),
             (c"idle", c"yes"),
-            (c"cache", c"no"),
-            (c"demuxer-readahead-secs", c"1"),
-            (c"demuxer-max-bytes", c"1MiB"),
             (c"demuxer-max-back-bytes", c"256KiB"),
             (c"audio-channels", c"stereo"),
             #[cfg(all(target_os = "android", not(test)))]
@@ -287,6 +294,20 @@ impl Player {
             (c"ao", c"null"),
         ] {
             player.option(name, value)?;
+        }
+        if player.input.webdav {
+            // A bounded packet queue covers short outages. Do not delay first
+            // sound or seek, and resume automatically after an underrun.
+            player.option(c"cache", c"yes")?;
+            player.option(c"cache-secs", c"10")?;
+            player.option(c"demuxer-max-bytes", c"3MiB")?;
+            player.option(c"cache-pause", c"yes")?;
+            player.option(c"cache-pause-initial", c"no")?;
+            player.option(c"cache-pause-wait", c"1")?;
+        } else {
+            player.option(c"cache", c"no")?;
+            player.option(c"demuxer-readahead-secs", c"1")?;
+            player.option(c"demuxer-max-bytes", c"1MiB")?;
         }
         if offset > 0.0 && player.input.length.is_some() {
             player.option(c"start", &CString::new(format!("{offset:.3}")).unwrap())?;
@@ -393,22 +414,27 @@ impl Player {
 }
 
 #[cfg(test)]
+pub(crate) fn silent_wav(sample_rate: u32, seconds: u32) -> Vec<u8> {
+    let mut wav = Vec::<u8>::from(*b"RIFF");
+    let bytes = sample_rate * 2 * seconds;
+    wav.extend((bytes + 36).to_le_bytes());
+    wav.extend(b"WAVEfmt \x10\0\0\0\x01\0\x01\0");
+    wav.extend(sample_rate.to_le_bytes());
+    wav.extend((sample_rate * 2).to_le_bytes());
+    wav.extend(b"\x02\0\x10\0data");
+    wav.extend(bytes.to_le_bytes());
+    wav.resize(44 + bytes as usize, 0);
+    wav
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use std::io::Cursor;
     use std::time::{Duration, Instant};
 
     fn wav() -> Vec<u8> {
-        let mut wav = Vec::<u8>::from(*b"RIFF");
-        let bytes = 16_000_u32 * 3;
-        wav.extend((bytes + 36).to_le_bytes());
-        wav.extend(b"WAVEfmt \x10\0\0\0\x01\0\x01\0");
-        wav.extend(8000_u32.to_le_bytes());
-        wav.extend(16_000_u32.to_le_bytes());
-        wav.extend(b"\x02\0\x10\0data");
-        wav.extend(bytes.to_le_bytes());
-        wav.resize(44 + bytes as usize, 0);
-        wav
+        silent_wav(8000, 3)
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

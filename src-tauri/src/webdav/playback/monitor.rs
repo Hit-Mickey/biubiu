@@ -158,7 +158,7 @@ impl Read for Monitor {
             source.length,
             self.position,
             self.cancel.clone(),
-            None,
+            Purpose::Spectrum,
         )?;
         let n = stream.read(out)?;
         self.fallback = Some(stream);

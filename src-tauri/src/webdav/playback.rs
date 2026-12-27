@@ -14,6 +14,9 @@ use super::client::WebDavClient;
 use crate::http_audio::{AudioResponse, HttpAudio};
 
 const PREFIX: usize = 512 * 1024;
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+// Reconnect a silent socket while mpv still has some audio in its queue.
+const CHUNK_TIMEOUT: Duration = Duration::from_secs(4);
 mod monitor;
 pub(crate) use monitor::Feed;
 
@@ -31,13 +34,14 @@ struct Body {
 // Bound individual reads, not the total duration of a song.
 fn wait<T>(
     cancel: &CancellationToken,
+    timeout: Duration,
     operation: impl std::future::Future<Output = io::Result<T>>,
 ) -> io::Result<T> {
     tauri::async_runtime::block_on(async {
         tokio::select! {
             biased;
             _ = cancel.cancelled() => Err(io::ErrorKind::ConnectionAborted.into()),
-            result = tokio::time::timeout(Duration::from_secs(10), operation) =>
+            result = tokio::time::timeout(timeout, operation) =>
                 result.unwrap_or_else(|_| Err(io::ErrorKind::TimedOut.into())),
         }
     })
@@ -46,7 +50,7 @@ fn wait<T>(
 impl Read for Body {
     fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
         while self.chunk.is_empty() {
-            let Some(chunk) = wait(&self.cancel, async {
+            let Some(chunk) = wait(&self.cancel, CHUNK_TIMEOUT, async {
                 let read = self.response.chunk();
                 let result =
                     if let Some(signal) = self.handoff.as_ref().filter(|s| !s.is_cancelled()) {
@@ -70,15 +74,26 @@ impl Read for Body {
     }
 }
 
+enum Purpose {
+    Playback,
+    Prefetch(CancellationToken),
+    Spectrum,
+}
+
 fn open(
     client: WebDavClient,
     path: String,
     size: Option<u64>,
     position: u64,
     cancel: CancellationToken,
-    requested: Option<CancellationToken>,
+    purpose: Purpose,
 ) -> io::Result<HttpAudio> {
-    HttpAudio::from_source(size, position, move |start| {
+    let (playback, requested) = match purpose {
+        Purpose::Playback => (Some(cancel.clone()), None),
+        Purpose::Prefetch(handoff) => (None, Some(handoff)),
+        Purpose::Spectrum => (None, None),
+    };
+    HttpAudio::from_source(size, position, playback, move |start| {
         let mut headers = HeaderMap::new();
         headers.insert(ACCEPT_ENCODING, HeaderValue::from_static("identity"));
         if let Some(start) = start {
@@ -92,7 +107,7 @@ fn open(
                 HeaderValue::from_str(&range).map_err(io::Error::other)?,
             );
         }
-        let response = wait(&cancel, async {
+        let response = wait(&cancel, CONNECT_TIMEOUT, async {
             client
                 .request(&path, reqwest::Method::GET, Some(headers), None, true)
                 .await
@@ -177,7 +192,7 @@ impl Playback {
                 size,
                 0,
                 cancel.clone(),
-                Some(requested.clone()),
+                Purpose::Prefetch(requested.clone()),
             ) else {
                 return;
             };
@@ -250,7 +265,10 @@ impl Lease {
             .filter(|p| p.version == version)
             .and_then(|p| p.receiver.recv().ok());
         let Prepared { stream, prefix } = match prepared {
-            Some(p) => p,
+            Some(mut p) => {
+                p.stream.enable_playback_recovery(self.cancel.clone());
+                p
+            }
             None => Prepared {
                 stream: open(
                     client.clone(),
@@ -258,7 +276,7 @@ impl Lease {
                     size,
                     0,
                     self.cancel.clone(),
-                    None,
+                    Purpose::Playback,
                 )?,
                 prefix: Vec::with_capacity(
                     size.unwrap_or(PREFIX as u64).min(PREFIX as u64) as usize

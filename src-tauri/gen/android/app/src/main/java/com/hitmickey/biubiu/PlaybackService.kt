@@ -33,9 +33,22 @@ class PlaybackService : Service() {
             current?.syncLyrics()
         }
         fun update(context: Context, state: JSONObject) {
+            val previous = snapshot
             snapshot = state
-            if (current != null) current!!.sync()
-            else if (state.optBoolean("playing")) context.startForegroundService(Intent(context, PlaybackService::class.java))
+            val service = current
+            if (service == null) {
+                if (state.optBoolean("playing")) context.startForegroundService(Intent(context, PlaybackService::class.java))
+            } else if (previous.optBoolean("playing") && state.optBoolean("playing") &&
+                previous.optString("playId") == state.optString("playId") &&
+                previous.optString("title") == state.optString("title") &&
+                previous.optString("artist") == state.optString("artist") &&
+                previous.optDouble("duration", 0.0) == state.optDouble("duration", 0.0) &&
+                previous.optBoolean("mixWithOtherApps", true) == state.optBoolean("mixWithOtherApps", true)) {
+                // Clock corrections don't need a new notification or audio focus.
+                service.syncPosition()
+                if (previous.optDouble("rate") != state.optDouble("rate") ||
+                    previous.optLong("timeline") != state.optLong("timeline")) service.syncLyrics()
+            } else service.sync()
         }
     }
 
@@ -115,6 +128,22 @@ class PlaybackService : Service() {
         return Notification.Action.Builder(Icon.createWithResource(this, icon), name,
             PendingIntent.getService(this, command, intent, PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)).build()
     }
+    private fun syncPosition() {
+        val playing = snapshot.optBoolean("playing")
+        val state = when {
+            !playing -> PlaybackState.STATE_PAUSED
+            snapshot.optBoolean("buffering") -> PlaybackState.STATE_BUFFERING
+            else -> PlaybackState.STATE_PLAYING
+        }
+        // Sample at publication time even when the activity's UI thread was busy.
+        val position = if (playing) PhoneControls.positionMs() else (snapshot.optDouble("position", 0.0) * 1000).toLong()
+        val speed = if (state == PlaybackState.STATE_PLAYING) snapshot.optDouble("rate", 1.0).toFloat() else 0f
+        session.setPlaybackState(PlaybackState.Builder()
+            .setActions(PlaybackState.ACTION_PLAY or PlaybackState.ACTION_PAUSE or PlaybackState.ACTION_PLAY_PAUSE or
+                PlaybackState.ACTION_SKIP_TO_NEXT or PlaybackState.ACTION_SKIP_TO_PREVIOUS or PlaybackState.ACTION_SEEK_TO)
+            .setState(state, position, speed, SystemClock.elapsedRealtime()).build())
+    }
+
     private fun sync() {
         val playing = snapshot.optBoolean("playing")
         val title = snapshot.optString("title", "BiuBiu")
@@ -124,11 +153,7 @@ class PlaybackService : Service() {
             .putString(MediaMetadata.METADATA_KEY_DISPLAY_ICON_URI, mediaArtworkUri)
             .putString(MediaMetadata.METADATA_KEY_ART_URI, mediaArtworkUri)
             .putLong(MediaMetadata.METADATA_KEY_DURATION,(snapshot.optDouble("duration",0.0)*1000).toLong()).build())
-        session.setPlaybackState(PlaybackState.Builder()
-            .setActions(PlaybackState.ACTION_PLAY or PlaybackState.ACTION_PAUSE or PlaybackState.ACTION_PLAY_PAUSE or
-                PlaybackState.ACTION_SKIP_TO_NEXT or PlaybackState.ACTION_SKIP_TO_PREVIOUS or PlaybackState.ACTION_SEEK_TO)
-            .setState(if (playing) PlaybackState.STATE_PLAYING else PlaybackState.STATE_PAUSED,
-                (snapshot.optDouble("position",0.0)*1000).toLong(),if (playing) snapshot.optDouble("rate",1.0).toFloat() else 0f).build())
+        syncPosition()
         val notification = Notification.Builder(this, CHANNEL)
             .setSmallIcon(R.drawable.ic_playback).setLargeIcon(notificationArtwork)
             .setColor(0xff1088ff.toInt()).setContentTitle(title).setContentText(artist)

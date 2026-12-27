@@ -1,4 +1,7 @@
+mod media_clock;
 mod spectrum;
+#[cfg(all(test, desktop))]
+mod webdav_tests;
 
 use std::fs::File;
 use std::path::PathBuf;
@@ -18,6 +21,7 @@ use crate::mpv;
 use crate::storage::StorageManager;
 use crate::webdav::library::{track_version, WebDavManager};
 use crate::webdav::playback::{Feed, Lease};
+use media_clock::MediaClock;
 
 const PLAY_MODE_SEQUENCE: u8 = 1;
 const PLAY_MODE_LOOP: u8 = 2;
@@ -284,6 +288,7 @@ pub struct AudioEngineHandle {
     next_prepared: AtomicBool,
     app_handle: RwLock<Option<AppHandle>>,
     play_request: Mutex<u64>,
+    media_clock: Mutex<Option<MediaClock>>,
     #[cfg(desktop)]
     smtc_tx: Mutex<Option<std::sync::mpsc::Sender<SmtcUpdate>>>,
 }
@@ -339,6 +344,7 @@ impl AudioEngineHandle {
             next_prepared: AtomicBool::new(false),
             app_handle: RwLock::new(None),
             play_request: Mutex::new(0),
+            media_clock: Mutex::new(None),
             #[cfg(desktop)]
             smtc_tx: Mutex::new(None),
         });
@@ -366,10 +372,12 @@ impl AudioEngineHandle {
 
                 loop {
                     std::thread::sleep(Duration::from_millis(200));
-                    let Some(engine) = weak.upgrade() else { break; };
-                    let playing = engine.core.is_playing.load(Ordering::Relaxed) && *engine.core.active.lock();
-                    if playing && last_report.elapsed() >= Duration::from_secs(1)
-                    {
+                    let Some(engine) = weak.upgrade() else {
+                        break;
+                    };
+                    let playing = engine.core.is_playing.load(Ordering::Relaxed)
+                        && *engine.core.active.lock();
+                    if playing && last_report.elapsed() >= Duration::from_secs(1) {
                         last_report = Instant::now();
                         engine.prepare_next();
                         if let Some(track) = engine.current_track() {
@@ -393,16 +401,12 @@ impl AudioEngineHandle {
                             let _ = app.emit("sleep://expired", ());
                         }
                     }
-                    if playing && last_save.elapsed() >= Duration::from_secs(5)
-                    {
+                    if playing && last_save.elapsed() >= Duration::from_secs(5) {
                         engine.save_progress();
                         last_save = Instant::now();
                     }
                     if playing {
-                        if let Some(app) = engine.app_handle.read().as_ref() {
-                            let timeline = engine.core.timeline.load(Ordering::SeqCst);
-                            let _ = app.emit("audio://progress", serde_json::json!({ "timeline": timeline, "currentTime": engine.core.current_secs(), "duration": engine.core.duration_secs() }));
-                        }
+                        engine.emit_progress();
                     }
                 }
             })
@@ -543,19 +547,90 @@ impl AudioEngineHandle {
         }
     }
 
+    fn emit_progress(&self) {
+        let mut guard = self.media_clock.lock();
+        let Some(clock) = guard.as_mut() else { return };
+        let (timeline, position, duration) = {
+            let active = self.core.active.lock();
+            let timeline = self.core.timeline.load(Ordering::SeqCst);
+            if !*active
+                || !self.core.is_playing.load(Ordering::SeqCst)
+                || clock.timeline != timeline
+            {
+                return;
+            }
+            (
+                timeline,
+                self.core.position_ms.load(Ordering::Relaxed),
+                self.core.duration_secs(),
+            )
+        };
+        // Souvlaki exposes position but no rate, so desktop clocks assume 1x.
+        let speed = if cfg!(desktop) { 1.0 } else { self.core.rate() };
+        let corrected = clock.sample(Instant::now(), position, speed, false);
+        let buffering = clock.buffering;
+        if corrected {
+            let snap = self.get_state();
+            if snap.timeline != timeline || !snap.is_playing {
+                return;
+            }
+            self.sync_system_media(&snap, buffering);
+        }
+        drop(guard);
+        // Android's WebView can be suspended for minutes. Do not queue stale
+        // positions for it to replay when the activity returns.
+        #[cfg(target_os = "android")]
+        if !crate::android::foreground() {
+            return;
+        }
+        if let Some(app) = self.app_handle.read().as_ref() {
+            let _ = app.emit(
+                "audio://progress",
+                serde_json::json!({
+                    "timeline": timeline, "currentTime": position as f64 / 1000.0,
+                    "duration": duration, "buffering": buffering,
+                }),
+            );
+        }
+    }
+
     pub fn emit_state(&self) {
+        let mut guard = self.media_clock.lock();
         let snap = self.get_state();
+        if snap.is_playing {
+            let now = Instant::now();
+            let pos = millis(snap.current_time);
+            match guard.as_mut() {
+                Some(clock) if clock.timeline == snap.timeline => {
+                    clock.sample(now, pos, snap.rate, true);
+                }
+                _ => *guard = Some(MediaClock::new(snap.timeline, now, pos)),
+            }
+        } else {
+            *guard = None;
+        }
+        self.sync_system_media(&snap, guard.as_ref().is_some_and(|c| c.buffering));
+        drop(guard);
         if let Some(app) = self.app_handle.read().as_ref() {
             let _ = app.emit("audio://state", &snap);
-            #[cfg(target_os = "android")]
-            crate::android::sync_media(&snap, self.mix_with_other_apps.load(Ordering::Relaxed));
             #[cfg(target_os = "windows")]
             crate::thumbar::update_thumbar_state(app, snap.is_playing);
+        }
+    }
+
+    fn sync_system_media(&self, snap: &NativeAudioStateSnapshot, buffering: bool) {
+        #[cfg(target_os = "android")]
+        if self.app_handle.read().is_some() {
+            crate::android::sync_media(
+                snap,
+                self.mix_with_other_apps.load(Ordering::Relaxed),
+                buffering,
+            );
         }
         #[cfg(desktop)]
         if let Some(tx) = self.smtc_tx.lock().as_ref() {
             let _ = tx.send(SmtcUpdate::Playback {
-                is_playing: snap.is_playing,
+                is_playing: snap.is_playing && !buffering,
                 position_secs: snap.current_time,
             });
         }
@@ -1393,10 +1468,9 @@ fn open_media_source(
                 cache_audio.then_some(&engine.webdav.cache),
             )
             .map_err(|err| format!("无法读取 WebDAV 音频: {err}"))?;
-        let len = reader.byte_len();
         return Ok(Media {
             feed: Some(reader.feed.clone()),
-            input: mpv::Input::new(reader, len),
+            input: mpv::Input::webdav(reader),
             spectrum_src: src.to_owned(),
         });
     }

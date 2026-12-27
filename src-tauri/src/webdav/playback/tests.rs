@@ -207,6 +207,107 @@ async fn click_takes_the_available_prefix_before_slow_second_chunk() {
 }
 
 #[tokio::test]
+async fn playback_recovers_after_multiple_failures_without_skips_or_duplicate_cache_bytes() {
+    use axum::body::Body;
+    use futures_util::stream;
+
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let requests = seen.clone();
+    let app = Router::new().route(
+        "/item",
+        get(move |headers: HeaderMap| {
+            let mut requests = requests.lock();
+            requests.push(
+                headers
+                    .get(RANGE)
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or("")
+                    .to_owned(),
+            );
+            let index = requests.len();
+            async move {
+                match index {
+                    // The full GET was cut short without a Content-Length.
+                    1 => Body::from_stream(stream::iter([Ok::<_, io::Error>(bytes(0, 4096))]))
+                        .into_response(),
+                    2 => StatusCode::SERVICE_UNAVAILABLE.into_response(),
+                    3 => StatusCode::TOO_MANY_REQUESTS.into_response(),
+                    4 => StatusCode::REQUEST_TIMEOUT.into_response(),
+                    _ => (
+                        StatusCode::PARTIAL_CONTENT,
+                        [(CONTENT_RANGE, "bytes 4096-8191/8192")],
+                        bytes(4096, 8192),
+                    )
+                        .into_response(),
+                }
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    tokio::task::spawn_blocking(move || {
+        let root = tempfile::tempdir().unwrap();
+        let cache = WebDavCache::new(root.path());
+        let client = WebDavClient::new(
+            reqwest::Client::builder().no_proxy().build().unwrap(),
+            &url,
+            "",
+            "",
+        )
+        .unwrap();
+        let mut reader = Playback::default()
+            .claim(SRC)
+            .open(client, "/item".into(), Some(8192), VERSION, Some(&cache))
+            .unwrap();
+        let mut data = Vec::new();
+        reader.read_to_end(&mut data).unwrap();
+        assert_eq!(data, bytes(0, 8192));
+        assert_eq!(
+            &*seen.lock(),
+            &[
+                "bytes=0-",
+                "bytes=4096-",
+                "bytes=4096-",
+                "bytes=4096-",
+                "bytes=4096-"
+            ]
+        );
+        let saved = cache.complete_audio(VERSION, Some(8192)).unwrap();
+        assert_eq!(std::fs::read(saved).unwrap(), data);
+    })
+    .await
+    .unwrap();
+    server.abort();
+}
+
+#[tokio::test]
+async fn switching_tracks_interrupts_reconnect_backoff() {
+    let playback = Playback::default();
+    let cancel = playback.claim(SRC).cancel;
+    let (sent, retry) = tokio::sync::oneshot::channel();
+    let worker = tokio::task::spawn_blocking(move || {
+        let sent = Mutex::new(Some(sent));
+        HttpAudio::from_source(None, 0, Some(cancel), move |_| {
+            if let Some(sent) = sent.lock().take() {
+                let _ = sent.send(());
+            }
+            Err(io::ErrorKind::TimedOut.into())
+        })
+        .err()
+        .unwrap()
+        .kind()
+    });
+    retry.await.unwrap();
+    playback.claim("another");
+    let result = tokio::time::timeout(Duration::from_secs(1), worker)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(result, io::ErrorKind::ConnectionAborted);
+}
+
+#[tokio::test]
 async fn live_spectrum_reuses_playback_bytes_without_a_second_request() {
     let (client, seen) = fixture(false).await;
     tokio::task::spawn_blocking(move || {
@@ -255,7 +356,7 @@ fn switching_sources_cancels_the_previous_reader() {
     let lease = playback.claim(SRC);
     playback.claim("another");
     let start = Instant::now();
-    let result = wait::<()>(&lease.cancel, std::future::pending());
+    let result = wait::<()>(&lease.cancel, CHUNK_TIMEOUT, std::future::pending());
     assert_eq!(result.unwrap_err().kind(), io::ErrorKind::ConnectionAborted);
     assert!(start.elapsed() < Duration::from_secs(1));
 }

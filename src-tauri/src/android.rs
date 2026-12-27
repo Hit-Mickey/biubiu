@@ -89,7 +89,12 @@ extern "system" fn Java_com_hitmickey_biubiu_PhoneControls_command(
     };
     let audio = &state.audio;
     match action {
-        1 if !audio.get_state().is_playing => audio.dispatch_control("toggle"),
+        1 => {
+            let state = audio.get_state();
+            if !state.is_playing && !state.is_loading {
+                audio.dispatch_control("toggle");
+            }
+        }
         2 => audio.pause(),
         3 => audio.dispatch_control("next"),
         4 => audio.dispatch_control("prev"),
@@ -119,7 +124,7 @@ pub async fn android_status_lyrics(payload: Value) -> Result<(), String> {
     call("statusLyrics", payload).await
 }
 
-pub fn sync_media(s: &NativeAudioStateSnapshot, mix: bool) {
+pub fn sync_media(s: &NativeAudioStateSnapshot, mix: bool, buffering: bool) {
     // MediaSession updates are complete snapshots. Keep only the latest while
     // Android's UI thread is busy. User controls still go directly to the engine.
     static MEDIA: OnceLock<tokio::sync::watch::Sender<Value>> = OnceLock::new();
@@ -135,8 +140,12 @@ pub fn sync_media(s: &NativeAudioStateSnapshot, mix: bool) {
         });
         tx
     });
-    let _ = events.send(json!({"playing":s.is_playing, "title":s.title, "artist":s.artist, "mixWithOtherApps":mix,
-        "playId":s.play_id, "duration":s.duration, "position":s.current_time, "rate":s.rate, "hasTrack":!s.src.is_empty()}));
+    let _ = events.send(
+        json!({"playing":s.is_playing || s.is_loading, "buffering":buffering || s.is_loading,
+        "title":s.title, "artist":s.artist, "mixWithOtherApps":mix,
+        "playId":s.play_id, "timeline":s.timeline, "duration":s.duration, "position":s.current_time,
+        "rate":s.rate, "hasTrack":!s.src.is_empty()}),
+    );
 }
 
 pub fn secret(operation: &str, value: &str) -> Result<String, String> {

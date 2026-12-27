@@ -800,7 +800,16 @@ export const usePlayList = create<State & Action>()(
               }
             };
 
+            let wasBuffering = false;
             audio.ontimeupdate = () => {
+              const buffering = audio instanceof NativeAudioAdapter && audio.buffering;
+              if (buffering !== wasBuffering) {
+                wasBuffering = buffering;
+                if ("mediaSession" in navigator) {
+                  navigator.mediaSession.playbackState = buffering || audio.paused ? "paused" : "playing";
+                  updatePositionState();
+                }
+              }
               const currentTime = Math.round(audio.currentTime * 100) / 100;
               usePlayProgress.getState().setCurrentTime(currentTime);
               const playItem = get().getPlayItem?.();

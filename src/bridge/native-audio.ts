@@ -96,6 +96,7 @@ export class NativeAudioAdapter {
   private _src = "";
   private _backendSrc = "";
   private _paused = true;
+  private _buffering = false;
   private _seeking = false;
   private _volume = 0.5;
   private _muted = false;
@@ -125,6 +126,7 @@ export class NativeAudioAdapter {
     const unState = await listen<NativeAudioStateSnapshot>("audio://state", event => {
       const snap = event.payload;
       if (!snap?.src || snap.isLoading || snap.src !== this._src || snap.timeline < this._timeline) return;
+      if (this._timeline !== snap.timeline || !snap.isPlaying) this._buffering = false;
       this._timeline = snap.timeline;
       this._backendSrc = snap.src;
 
@@ -162,7 +164,7 @@ export class NativeAudioAdapter {
       this.emit("timeupdate");
     });
 
-    const unProgress = await listen<{ currentTime: number; duration: number; timeline: number }>(
+    const unProgress = await listen<{ currentTime: number; duration: number; timeline: number; buffering?: boolean }>(
       "audio://progress",
       event => {
         if (
@@ -174,6 +176,7 @@ export class NativeAudioAdapter {
         )
           return;
         const { currentTime, duration } = event.payload;
+        this._buffering = event.payload.buffering === true;
         if (Number.isFinite(currentTime)) {
           this._baseTime = currentTime;
           this._basePerfMs = performance.now();
@@ -231,6 +234,7 @@ export class NativeAudioAdapter {
     this._seekSeq++;
     this._timeline = snap.timeline;
     this._src = this._backendSrc = snap.src;
+    this._buffering = false;
     this._error = null;
     this._pendingSeek = null;
     this._seeking = false;
@@ -257,6 +261,7 @@ export class NativeAudioAdapter {
     const next = value || "";
     if (next === this._src && next !== "") return;
     this._src = next;
+    this._buffering = false;
     this._backendSrc = "";
     this._paused = true;
     this._baseTime = 0;
@@ -278,6 +283,10 @@ export class NativeAudioAdapter {
     return this._paused;
   }
 
+  get buffering(): boolean {
+    return this._buffering && !this._paused;
+  }
+
   get seeking(): boolean {
     return this._seeking;
   }
@@ -291,7 +300,7 @@ export class NativeAudioAdapter {
   }
 
   get currentTime(): number {
-    if (this._paused || this._seeking || !this._src) {
+    if (this._paused || this._buffering || this._seeking || !this._src) {
       return this._baseTime;
     }
     const elapsedSec = Math.min(0.2, Math.max(0, (performance.now() - this._basePerfMs) / 1000)) * this._rate;
@@ -303,6 +312,7 @@ export class NativeAudioAdapter {
   }
 
   set currentTime(value: number) {
+    this._buffering = false;
     const sec = Number.isFinite(value) ? Math.max(0, value) : 0;
     this._baseTime = sec;
     this._basePerfMs = performance.now();
@@ -411,6 +421,7 @@ export class NativeAudioAdapter {
       if (loadSeq !== this._loadSeq || playSeq !== this._playSeq || snap.timeline < this._timeline) return;
       this._timeline = snap.timeline;
       this._error = null;
+      this._buffering = false;
       this._backendSrc = snap.src;
       const started = this._paused && snap.isPlaying;
       this._paused = !snap.isPlaying;

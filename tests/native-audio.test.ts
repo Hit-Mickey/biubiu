@@ -280,3 +280,27 @@ it("bounds interpolation while buffering, then follows the actual output clock",
   send("progress", state(1, 14));
   expect(audio.currentTime).toBe(10.1);
 });
+
+it("freezes the displayed position without pausing, then resumes from the decoder clock", async () => {
+  vi.stubGlobal("__TAURI_INTERNALS__", {});
+  const now = vi.spyOn(performance, "now").mockReturnValue(0);
+  const audio = new NativeAudioAdapter();
+  await vi.waitFor(() => expect(handlers.size).toBe(4));
+  audio.adoptSnapshot(state(3, 52));
+  const pause = vi.fn();
+  audio.onpause = pause;
+  send("progress", { ...state(3, 52), buffering: true });
+  now.mockReturnValue(8_000);
+  expect(audio.currentTime).toBe(52);
+  expect(audio.paused).toBe(false);
+  expect(pause).not.toHaveBeenCalled();
+  send("progress", { ...state(3, 52.1), buffering: false });
+  now.mockReturnValue(8_100);
+  expect(audio.currentTime).toBeCloseTo(52.2);
+  send("progress", { ...state(3, 52.2), buffering: true });
+  send("state", { ...state(3, 52.2), isPlaying: false });
+  send("progress", state(3, 53));
+  expect(audio.currentTime).toBe(52.2);
+  expect(audio.paused).toBe(true);
+  expect(audio.buffering).toBe(false);
+});
