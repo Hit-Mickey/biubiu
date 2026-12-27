@@ -15,6 +15,7 @@ export const defaultAppSettings: AppSettings = {
   themeMode: "system",
   pageTransition: "none",
   showSearchHistory: true,
+  githubProxyUrl: "",
   proxySettings: {
     type: "none",
     host: "",

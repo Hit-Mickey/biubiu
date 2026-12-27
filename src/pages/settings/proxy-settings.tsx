@@ -21,6 +21,65 @@ const PROXY_INPUT_CLASS_NAMES = {
   input: "min-w-0",
 };
 
+function isGithubPrefix(value: string) {
+  if (!value) return true;
+  if (!/^https?:\/\/[^/]/i.test(value) || /[\s?#\\]/.test(value)) return false;
+  try {
+    const url = new URL(value);
+    const local = ["localhost", "127.0.0.1", "[::1]"].includes(url.hostname);
+    return !url.username && !url.password && (url.protocol === "https:" || local);
+  } catch {
+    return false;
+  }
+}
+
+const GithubProxyInput = ({ value, onChange }: { value: string; onChange: (url: string) => void }) => {
+  const [draft, setDraft] = React.useState(value);
+  const [invalid, setInvalid] = React.useState(false);
+  const save = (text: string) => {
+    const prefix = text.trim();
+    if (!isGithubPrefix(prefix)) {
+      setInvalid(true);
+      return;
+    }
+    setInvalid(false);
+    setDraft(prefix);
+    if (prefix !== value) onChange(prefix);
+  };
+
+  return (
+    <div className="w-full max-w-xl min-w-0 space-y-1">
+      <Input
+        isClearable
+        label="GitHub 加速链接"
+        labelPlacement="outside"
+        placeholder="https://mirror.example.com/"
+        classNames={PROXY_INPUT_CLASS_NAMES}
+        inputMode="url"
+        autoCapitalize="none"
+        autoCorrect="off"
+        spellCheck="false"
+        value={draft}
+        isInvalid={invalid}
+        errorMessage="链接未保存。请填写 HTTPS 加速前缀，去掉账号、密码和查询参数。"
+        description="检查更新和下载安装包时使用。请填写支持 GitHub API 和文件下载的可信加速前缀，留空使用原地址。"
+        onValueChange={text => {
+          setInvalid(false);
+          setDraft(text);
+        }}
+        onBlur={event => save(event.target.value)}
+        onClear={() => save("")}
+        onKeyDown={event => {
+          if (event.key === "Enter" && !event.nativeEvent.isComposing) {
+            event.preventDefault();
+            event.currentTarget.blur();
+          }
+        }}
+      />
+    </div>
+  );
+};
+
 const ProxySettings: React.FC<ProxySettingsProps> = ({ control }) => {
   return (
     <Form className="w-full max-w-full min-w-0 space-y-6 @max-[36rem]/settings-page:items-stretch">
@@ -125,6 +184,11 @@ const ProxySettings: React.FC<ProxySettingsProps> = ({ control }) => {
             </div>
           );
         }}
+      />
+      <Controller
+        control={control}
+        name="githubProxyUrl"
+        render={({ field }) => <GithubProxyInput value={field.value ?? ""} onChange={field.onChange} />}
       />
     </Form>
   );

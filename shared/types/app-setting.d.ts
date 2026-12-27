@@ -31,6 +31,7 @@ interface AppSettings {
   pageTransition: PageTransition;
   showSearchHistory: boolean;
   proxySettings: ProxySettings;
+  githubProxyUrl: string;
   sideMenuCollapsed: boolean;
   sideMenuWidth: number;
   sideMenuCollectionFolded: {

@@ -115,6 +115,14 @@ pub struct NativeQueueSnapshot {
     pub should_keep_pages_order_in_random_play_mode: bool,
 }
 
+#[derive(Clone, Copy)]
+enum QueueAction {
+    Ended(u64),
+    Next,
+    Previous,
+    Current,
+}
+
 impl NativeQueueSnapshot {
     fn tracks(&self) -> &[NativeQueueTrack] {
         self.list.as_deref().unwrap_or_default()
@@ -176,11 +184,43 @@ impl NativeQueueSnapshot {
         if self.play_mode == PLAY_MODE_SEQUENCE && index + 1 == self.tracks().len() {
             return None;
         }
-        if let Some(id) = self.next_id.as_ref() {
-            return self.tracks().iter().find(|item| &item.id == id);
-        }
-        let next = self.next_index(index);
+        let next = self.queued_next_index(index);
         self.tracks().get(next)
+    }
+
+    fn queued_next_index(&mut self, index: usize) -> usize {
+        self.next_id
+            .as_ref()
+            .and_then(|id| self.tracks().iter().position(|t| &t.id == id))
+            .unwrap_or_else(|| self.next_index(index))
+    }
+
+    fn select(&mut self, action: QueueAction) -> Option<NativeQueueTrack> {
+        let len = self.tracks().len();
+        if len == 0 {
+            return None;
+        }
+        let current = self
+            .play_id
+            .as_deref()
+            .and_then(|id| self.tracks().iter().position(|t| t.id == id));
+        let index = current.unwrap_or(0);
+        let target = match action {
+            QueueAction::Current => return Some(self.tracks()[current?].clone()),
+            QueueAction::Previous => (index + len - 1) % len,
+            QueueAction::Ended(_) if self.play_mode == PLAY_MODE_SEQUENCE && index + 1 == len => {
+                return None
+            }
+            QueueAction::Next | QueueAction::Ended(_) => {
+                let next = self.queued_next_index(index);
+                self.next_id = None;
+                next
+            }
+        };
+        let track = self.tracks()[target].clone();
+        self.play_id = Some(track.id.clone());
+        self.random_offset = None;
+        Some(track)
     }
 }
 
@@ -484,10 +524,14 @@ impl AudioEngineHandle {
     }
 
     pub fn get_state(&self) -> NativeAudioStateSnapshot {
+        let active = self.core.active.lock();
         let playing = self.core.is_playing.load(Ordering::Relaxed);
-        let loading = playing
-            && !*self.core.active.lock()
-            && self.current_src.read().starts_with("biu-webdav://audio/");
+        let loading = playing && !*active;
+        let src = self.current_src.read().clone();
+        let timeline = self.core.timeline.load(Ordering::SeqCst);
+        let current_time = self.core.current_secs();
+        let engine_dur = self.core.duration_secs();
+        drop(active);
         let meta = self.metadata.read().clone();
         let q = self.queue.read();
         let cur_item = q
@@ -504,7 +548,6 @@ impl AudioEngineHandle {
             .cover
             .or_else(|| cur_item.and_then(|i| i.page_cover.clone().or_else(|| i.cover.clone())));
         let dur = {
-            let engine_dur = self.core.duration_secs();
             if engine_dur > 0.0 {
                 engine_dur
             } else {
@@ -515,11 +558,11 @@ impl AudioEngineHandle {
         };
 
         NativeAudioStateSnapshot {
-            timeline: self.core.timeline.load(Ordering::SeqCst),
-            src: self.current_src.read().clone(),
+            timeline,
+            src,
             is_playing: playing && !loading,
             is_loading: loading,
-            current_time: self.core.current_secs(),
+            current_time,
             duration: dur,
             volume: self.core.volume(),
             muted: self.core.muted.load(Ordering::Relaxed),
@@ -627,6 +670,11 @@ impl AudioEngineHandle {
     }
 
     pub fn set_metadata(&self, meta: NativeTrackMetadata) {
+        self.update_metadata(meta);
+        self.emit_state();
+    }
+
+    fn update_metadata(&self, meta: NativeTrackMetadata) {
         #[cfg(desktop)]
         if let Some(tx) = self.smtc_tx.lock().as_ref() {
             let _ = tx.send(SmtcUpdate::Metadata {
@@ -637,7 +685,6 @@ impl AudioEngineHandle {
             });
         }
         *self.metadata.write() = meta;
-        self.emit_state();
     }
 
     pub fn sync_queue(&self, snapshot: NativeQueueSnapshot) {
@@ -747,8 +794,11 @@ impl AudioEngineHandle {
     }
 
     pub fn pause(&self) {
-        self.reserve_play();
-        self.core.is_playing.store(false, Ordering::SeqCst);
+        {
+            let mut request = self.play_request.lock();
+            *request += 1;
+            self.core.is_playing.store(false, Ordering::SeqCst);
+        }
         self.reporter
             .finish(false, self.core.current_secs(), self.core.duration_secs());
         self.save_progress();
@@ -756,25 +806,35 @@ impl AudioEngineHandle {
     }
 
     pub fn stop(&self) {
-        self.reserve_play();
-        self.finish_play_report();
-        self.core.is_playing.store(false, Ordering::SeqCst);
         {
-            let mut active = self.core.active.lock();
-            self.core.generation.fetch_add(1, Ordering::SeqCst);
-            self.core.timeline.fetch_add(1, Ordering::SeqCst);
-            self.core.position_ms.store(0, Ordering::SeqCst);
-            self.core.duration_ms.store(0, Ordering::SeqCst);
-            self.core.seek_target_ms.store(u64::MAX, Ordering::SeqCst);
-            *self.current_src.write() = String::new();
-            self.webdav.playback.claim("");
-            *active = false;
+            let mut request = self.play_request.lock();
+            *request += 1;
+            self.finish_play_report();
+            self.reset_decoder(false);
         }
         #[cfg(desktop)]
         if let Some(tx) = self.smtc_tx.lock().as_ref() {
             let _ = tx.send(SmtcUpdate::Stopped);
         }
         self.emit_state();
+    }
+
+    // Called under play_request. While handing off to a new track the user
+    // still wants playback, even though neither decoder is ready.
+    fn reset_decoder(&self, continuing: bool) {
+        let mut active = self.core.active.lock();
+        self.core.generation.fetch_add(1, Ordering::SeqCst);
+        self.core.timeline.fetch_add(1, Ordering::SeqCst);
+        self.core.position_ms.store(0, Ordering::SeqCst);
+        self.core.duration_ms.store(0, Ordering::SeqCst);
+        self.core.seek_target_ms.store(u64::MAX, Ordering::SeqCst);
+        self.core.is_playing.store(continuing, Ordering::SeqCst);
+        self.current_src.write().clear();
+        self.webdav.playback.cancel_active();
+        if !continuing {
+            self.webdav.playback.discard();
+        }
+        *active = false;
     }
 
     pub fn seek(&self, position_secs: f64) {
@@ -847,7 +907,7 @@ impl AudioEngineHandle {
             (gen, self.webdav.playback.claim(&src))
         };
         drop(active);
-        if src.starts_with("biu-webdav://audio/") {
+        if cfg!(target_os = "android") || src.starts_with("biu-webdav://audio/") {
             self.emit_state();
         }
         let engine = self.clone();
@@ -902,20 +962,22 @@ impl AudioEngineHandle {
         result.map(|_| self.get_state())
     }
 
-    /// Dispatch media control (from tray, shortcut, thumbar, SMTC, or mini player).
-    /// Uses Main WebView if alive (preserving Bilibili heartbeats/history/lyrics),
-    /// or autonomously controls the Rust audio engine & queue when Main WebView is destroyed!
-    pub fn dispatch_control(self: &Arc<Self>, command: &str) {
-        let has_main = self
-            .app_handle
+    fn main_handles_playback(&self) -> bool {
+        // Don't query the activity or wait for a suspended WebView on Android.
+        #[cfg(target_os = "android")]
+        if !crate::android::foreground() {
+            return false;
+        }
+        self.app_handle
             .read()
             .as_ref()
             .and_then(|app| app.get_webview_window("main"))
-            .is_some();
+            .is_some()
+    }
 
-        #[cfg(target_os = "android")]
-        let has_main = has_main && crate::android::foreground();
-        if has_main {
+    /// The visible player handles controls. Otherwise the native queue owns them.
+    pub fn dispatch_control(self: &Arc<Self>, command: &str) {
+        if self.main_handles_playback() {
             if let Some(app) = self.app_handle.read().as_ref() {
                 match command {
                     "toggle" | "togglePlay" => {
@@ -935,7 +997,6 @@ impl AudioEngineHandle {
             }
         }
 
-        // Autonomous Rust playback control when main WebView is destroyed
         match command {
             "toggle" | "togglePlay" => {
                 if self.core.is_playing.load(Ordering::Relaxed) {
@@ -962,12 +1023,12 @@ impl AudioEngineHandle {
                             });
                         });
                     } else {
-                        self.autonomous_play_current();
+                        self.play_from_queue(QueueAction::Current);
                     }
                 }
             }
-            "next" => self.autonomous_next(),
-            "prev" => self.autonomous_prev(),
+            "next" => self.play_from_queue(QueueAction::Next),
+            "prev" => self.play_from_queue(QueueAction::Previous),
             "volumeUp" => self.set_volume((self.core.volume() + 0.05).min(1.0)),
             "volumeDown" => self.set_volume((self.core.volume() - 0.05).max(0.0)),
             _ => {}
@@ -1060,6 +1121,10 @@ impl AudioEngineHandle {
     }
 
     fn on_track_ended(self: &Arc<Self>, gen: u64) {
+        if !self.main_handles_playback() {
+            self.play_from_queue(QueueAction::Ended(gen));
+            return;
+        }
         let timeline = {
             let mut active = self.core.active.lock();
             if self.core.generation.load(Ordering::SeqCst) != gen {
@@ -1071,159 +1136,90 @@ impl AudioEngineHandle {
         };
         self.emit_state();
         self.finish_play_report();
-        let has_main = self
-            .app_handle
-            .read()
-            .as_ref()
-            .and_then(|app| app.get_webview_window("main"))
-            .is_some();
-
-        #[cfg(target_os = "android")]
-        let has_main = has_main && crate::android::foreground();
-        if has_main {
-            if let Some(app) = self.app_handle.read().as_ref() {
-                let _ = app.emit(
-                    "audio://ended",
-                    serde_json::json!({ "looped": false, "timeline":timeline }),
-                );
-            }
-            return;
+        if let Some(app) = self.app_handle.read().as_ref() {
+            let _ = app.emit(
+                "audio://ended",
+                serde_json::json!({ "looped": false, "timeline": timeline }),
+            );
         }
-
-        // Main WebView is destroyed: advance queue natively in Rust!
-        let should_stop = {
-            let q = self.queue.read();
-            if q.tracks().is_empty() {
-                true
-            } else if q.play_mode == PLAY_MODE_SEQUENCE {
-                let idx = q
-                    .play_id
-                    .as_deref()
-                    .and_then(|id| q.tracks().iter().position(|t| t.id == id))
-                    .unwrap_or(0);
-                idx + 1 >= q.tracks().len()
-            } else {
-                false
-            }
-        };
-
-        if should_stop {
-            self.core.position_ms.store(0, Ordering::SeqCst);
-            self.pause();
-            return;
-        }
-        self.autonomous_next();
     }
 
-    fn autonomous_next(self: &Arc<Self>) {
-        let target_track = {
-            let mut q = self.queue.write();
-            if q.tracks().is_empty() {
+    fn play_from_queue(self: &Arc<Self>, action: QueueAction) {
+        // Reserve and move the cursor together: a late EOF must never undo a
+        // pause, a sleep timer or a more recent skip.
+        let mut serial = self.play_request.lock();
+        if let QueueAction::Ended(gen) = action {
+            let mut active = self.core.active.lock();
+            if self.core.generation.load(Ordering::SeqCst) != gen {
                 return;
             }
-            if let Some(next_id) = q.next_id.take() {
-                q.play_id = Some(next_id);
-            } else {
-                let cur_idx = q
-                    .play_id
-                    .as_deref()
-                    .and_then(|id| q.tracks().iter().position(|t| t.id == id))
-                    .unwrap_or(0);
-                let next_idx = q.next_index(cur_idx);
-                q.play_id = Some(q.tracks()[next_idx].id.clone());
-            }
-            q.random_offset = None;
-            q.play_id
-                .as_deref()
-                .and_then(|id| q.tracks().iter().find(|t| t.id == id))
-                .cloned()
-        };
-        if let Some(track) = target_track {
-            self.spawn_autonomous_track_play(track);
-        }
-    }
-
-    fn autonomous_prev(self: &Arc<Self>) {
-        let target_track = {
-            let mut q = self.queue.write();
-            if q.tracks().is_empty() {
+            *active = false;
+            if !self.core.is_playing.load(Ordering::SeqCst) {
                 return;
             }
-            let cur_idx = q
-                .play_id
-                .as_deref()
-                .and_then(|id| q.tracks().iter().position(|t| t.id == id))
-                .unwrap_or(0);
-            let prev_idx = (cur_idx + q.tracks().len() - 1) % q.tracks().len();
-            q.random_offset = None;
-            q.play_id = Some(q.tracks()[prev_idx].id.clone());
-            Some(q.tracks()[prev_idx].clone())
-        };
-        if let Some(track) = target_track {
-            self.spawn_autonomous_track_play(track);
         }
-    }
-
-    fn autonomous_play_current(self: &Arc<Self>) {
-        let track = {
-            let q = self.queue.read();
-            q.play_id
-                .as_deref()
-                .and_then(|id| q.tracks().iter().find(|t| t.id == id))
-                .cloned()
+        let selected = self.queue.write().select(action);
+        let Some(track) = selected else {
+            if matches!(action, QueueAction::Ended(_)) {
+                self.finish_play_report();
+                self.core.is_playing.store(false, Ordering::SeqCst);
+                self.core.position_ms.store(0, Ordering::SeqCst);
+                drop(serial);
+                self.save_progress();
+                self.emit_state();
+            }
+            return;
         };
-        if let Some(t) = track {
-            self.spawn_autonomous_track_play(t);
-        }
-    }
 
-    fn spawn_autonomous_track_play(self: &Arc<Self>, track: NativeQueueTrack) {
-        self.lyrics
-            .retain_track(self.queue.read().play_id.as_deref());
-        self.stop();
-        let request = self.reserve_play();
+        *serial += 1;
+        let request = *serial;
+        self.finish_play_report();
+        // Publish a single buffering transition. Stopping here would detach
+        // Android's foreground service before the next source can be opened.
+        self.reset_decoder(true);
+        self.lyrics.retain_track(Some(&track.id));
+        self.update_metadata(NativeTrackMetadata {
+            play_id: Some(track.id.clone()),
+            title: Some(
+                track
+                    .page_title
+                    .clone()
+                    .unwrap_or_else(|| track.title.clone()),
+            ),
+            artist: track.owner_name.clone(),
+            cover: track.page_cover.clone().or_else(|| track.cover.clone()),
+            duration: track.duration,
+        });
+        drop(serial);
+        self.emit_state();
+
         let eng = self.clone();
         tauri::async_runtime::spawn(async move {
-            let url = match eng.resolve_track_audio_url(&track).await {
-                Some(u) => u,
-                None => return,
-            };
-            if *eng.play_request.lock() != request
-                || eng.queue.read().play_id.as_deref() != Some(&track.id)
-            {
+            let url = eng.resolve_track_audio_url(&track).await;
+            let serial = eng.play_request.lock();
+            if *serial != request {
                 return;
             }
-            let title = track
-                .page_title
-                .clone()
-                .unwrap_or_else(|| track.title.clone());
-            let cover = track.page_cover.clone().or_else(|| track.cover.clone());
-            eng.set_metadata(NativeTrackMetadata {
-                play_id: Some(track.id.clone()),
-                title: Some(title),
-                artist: track.owner_name.clone(),
-                cover,
-                duration: track.duration,
-            });
-            let vol = eng.core.volume();
-            let muted = eng.core.muted.load(Ordering::Relaxed);
-            let rate = eng.core.rate();
-            let looping = eng.core.looping.load(Ordering::Relaxed);
+            let Some(url) = url.filter(|u| {
+                !u.is_empty() && eng.queue.read().play_id.as_deref() == Some(&track.id)
+            }) else {
+                eng.core.is_playing.store(false, Ordering::SeqCst);
+                eng.webdav.playback.discard();
+                drop(serial);
+                eng.emit_state();
+                return;
+            };
+            drop(serial);
             tauri::async_runtime::spawn_blocking(move || {
-                if *eng.play_request.lock() != request
-                    || eng.queue.read().play_id.as_deref() != Some(&track.id)
-                {
-                    return;
-                }
                 if eng
                     .play(PlayRequest {
                         request,
                         src: url,
                         start_secs: 0.0,
-                        volume: vol,
-                        muted,
-                        rate,
-                        looping,
+                        volume: eng.core.volume(),
+                        muted: eng.core.muted.load(Ordering::Relaxed),
+                        rate: eng.core.rate(),
+                        looping: eng.core.looping.load(Ordering::Relaxed),
                     })
                     .is_ok()
                 {
@@ -1595,7 +1591,7 @@ fn run_player(
                     }
                 }
             }
-            if restart && restarting_loop && src.starts_with("biu-webdav://audio/") {
+            if restart && restarting_loop {
                 engine.emit_state();
             }
         }
@@ -1768,6 +1764,28 @@ mod tests {
         assert!(queue.upcoming().is_none());
         queue.play_mode = PLAY_MODE_LOOP;
         assert_eq!(queue.upcoming().unwrap().id, "a");
+    }
+
+    #[test]
+    fn background_queue_consumes_the_prepared_track_and_stops_at_sequence_end() {
+        let mut queue: NativeQueueSnapshot = serde_json::from_value(serde_json::json!({
+            "list": (["a","b","c"].map(|id| serde_json::json!({"id":id,"title":id,"type":"audio"}))),
+            "playId":"a", "nextId":"c", "playMode":PLAY_MODE_SEQUENCE,
+            "shouldKeepPagesOrderInRandomPlayMode":true
+        })).unwrap();
+        assert_eq!(queue.upcoming().unwrap().id, "c");
+        assert_eq!(queue.select(QueueAction::Ended(1)).unwrap().id, "c");
+        assert!(queue.next_id.is_none());
+        assert!(queue.select(QueueAction::Ended(2)).is_none());
+        assert_eq!(queue.select(QueueAction::Current).unwrap().id, "c");
+        assert_eq!(queue.select(QueueAction::Next).unwrap().id, "a");
+        assert_eq!(queue.select(QueueAction::Previous).unwrap().id, "c");
+        queue.play_mode = PLAY_MODE_RANDOM;
+        queue.next_id = Some("removed".into());
+        queue.random_offset = Some(2);
+        assert_eq!(queue.upcoming().unwrap().id, "b");
+        assert_eq!(queue.select(QueueAction::Ended(3)).unwrap().id, "b");
+        assert!(queue.random_offset.is_none());
     }
 
     #[test]

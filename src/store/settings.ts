@@ -80,6 +80,7 @@ export const useSettings = create<AppSettings & SettingsActions>()(
           pageTransition: state.pageTransition,
           showSearchHistory: state.showSearchHistory,
           proxySettings: state.proxySettings,
+          githubProxyUrl: state.githubProxyUrl,
           sideMenuCollapsed: state.sideMenuCollapsed,
           sideMenuWidth: state.sideMenuWidth,
           sideMenuCollectionFolded: state.sideMenuCollectionFolded,

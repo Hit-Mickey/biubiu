@@ -38,7 +38,7 @@ class PlaybackService : Service() {
             val service = current
             if (service == null) {
                 if (state.optBoolean("playing")) context.startForegroundService(Intent(context, PlaybackService::class.java))
-            } else if (previous.optBoolean("playing") && state.optBoolean("playing") &&
+            } else if (service.inForeground && previous.optBoolean("playing") && state.optBoolean("playing") &&
                 previous.optString("playId") == state.optString("playId") &&
                 previous.optString("title") == state.optString("title") &&
                 previous.optString("artist") == state.optString("artist") &&
@@ -56,6 +56,8 @@ class PlaybackService : Service() {
     private lateinit var audio: AudioManager
     private lateinit var focus: AudioFocusRequest
     private lateinit var wake: PowerManager.WakeLock
+    private lateinit var notifications: NotificationManager
+    private var inForeground = false
     private val notificationArtwork by lazy { Icon.createWithResource(this, R.mipmap.ic_launcher_round) }
     private val mediaArtworkUri by lazy {
         "${ContentResolver.SCHEME_ANDROID_RESOURCE}://$packageName/${R.drawable.media_artwork}"
@@ -92,7 +94,8 @@ class PlaybackService : Service() {
     override fun onCreate() {
         super.onCreate()
         current = this
-        getSystemService(NotificationManager::class.java).createNotificationChannel(
+        notifications = getSystemService(NotificationManager::class.java)
+        notifications.createNotificationChannel(
             NotificationChannel(CHANNEL, "音乐播放", NotificationManager.IMPORTANCE_LOW))
         wake = getSystemService(PowerManager::class.java).newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "BiuBiu:playback")
         audio = getSystemService(AudioManager::class.java)
@@ -144,8 +147,9 @@ class PlaybackService : Service() {
             .setState(state, position, speed, SystemClock.elapsedRealtime()).build())
     }
 
-    private fun sync() {
+    private fun sync(startRequested: Boolean = false) {
         val playing = snapshot.optBoolean("playing")
+        val hasTrack = snapshot.optBoolean("hasTrack")
         val title = snapshot.optString("title", "BiuBiu")
         val artist = snapshot.optString("artist", "")
         session.setMetadata(MediaMetadata.Builder().putString(MediaMetadata.METADATA_KEY_TITLE,title)
@@ -163,7 +167,14 @@ class PlaybackService : Service() {
                 if (playing) "暂停" else "播放"))
             .addAction(action(3, android.R.drawable.ic_media_next, "下一首"))
             .setStyle(Notification.MediaStyle().setMediaSession(session.sessionToken).setShowActionsInCompactView(0,1,2)).build()
-        startForeground(ID, notification)
+        // A startForegroundService request must be fulfilled even if a pause
+        // arrived before onStartCommand. Track changes only update the card.
+        if (!inForeground && (playing || startRequested)) {
+            startForeground(ID, notification)
+            inForeground = true
+        } else if (playing || hasTrack) {
+            notifications.notify(ID, notification)
+        }
         syncLyrics()
         if (playing) {
             if (!wake.isHeld) wake.acquire()
@@ -178,12 +189,18 @@ class PlaybackService : Service() {
             if (focused) audio.abandonAudioFocusRequest(focus)
             focused = false
             if (wake.isHeld) wake.release()
-            stopForeground(STOP_FOREGROUND_DETACH)
-            if (!snapshot.optBoolean("hasTrack")) stopSelf()
+            if (inForeground) {
+                stopForeground(if (hasTrack) STOP_FOREGROUND_DETACH else STOP_FOREGROUND_REMOVE)
+                inForeground = false
+            }
+            if (!hasTrack) {
+                notifications.cancel(ID)
+                stopSelf()
+            }
         }
     }
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        sync()
+        sync(startRequested = intent?.hasExtra("command") == false)
         intent?.getIntExtra("command", 0)?.takeIf { it in 1..4 }?.let { PhoneControls.command(it, 0) }
         return START_NOT_STICKY
     }

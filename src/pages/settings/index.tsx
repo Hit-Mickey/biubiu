@@ -34,6 +34,7 @@ const useSystemSettingsForm = () => {
     pageTransition,
     showSearchHistory,
     proxySettings,
+    githubProxyUrl,
     reportPlayHistory,
     mixWithOtherApps,
     doubleTapToPlay,
@@ -55,6 +56,7 @@ const useSystemSettingsForm = () => {
       pageTransition: s.pageTransition,
       showSearchHistory: s.showSearchHistory,
       proxySettings: s.proxySettings,
+      githubProxyUrl: s.githubProxyUrl,
       reportPlayHistory: s.reportPlayHistory,
       mixWithOtherApps: s.mixWithOtherApps,
       doubleTapToPlay: s.doubleTapToPlay,
@@ -85,6 +87,7 @@ const useSystemSettingsForm = () => {
       themeMode,
       pageTransition,
       showSearchHistory,
+      githubProxyUrl,
       proxySettings: proxySettings ?? {
         type: "none",
         host: "",
@@ -103,6 +106,12 @@ const useSystemSettingsForm = () => {
       if (!name) return;
       const patch = { [name]: (values as any)[name] } as Partial<AppSettings>;
       updateSettings(patch);
+      if (name === "githubProxyUrl") {
+        // The next manual check must fetch a fresh release from the new address.
+        useAppUpdateStore
+          .getState()
+          .setUpdate({ isUpdateAvailable: false, latestVersion: undefined, releaseNotes: undefined });
+      }
       if (name === "proxySettings" && values.proxySettings && window.electron?.setProxySettings) {
         window.electron.setProxySettings(values.proxySettings as ProxySettings);
       }

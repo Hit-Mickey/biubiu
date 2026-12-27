@@ -12,11 +12,46 @@ use tauri::{AppHandle, Emitter, Manager};
 use tokio::io::AsyncWriteExt;
 
 use crate::state::AppState;
+use crate::storage::StorageManager;
 
 #[cfg(desktop)]
 mod desktop;
 
 const GITHUB_RELEASES_URL: &str = "https://api.github.com/repos/Hit-Mickey/biubiu/releases/latest";
+const GITHUB_DOWNLOAD_BASE: &str = "https://github.com/Hit-Mickey/biubiu/releases/download/";
+
+// The prefix applies only to the updater. Keep the GitHub URL itself intact
+// for asset checks, including on an installer reused from the local cache.
+fn github_prefix(storage: &StorageManager) -> Result<String, String> {
+    let setting = storage
+        .get_app_setting_string("githubProxyUrl")
+        .unwrap_or_default();
+    let value = setting.trim();
+    if value.is_empty() {
+        return Ok(String::new());
+    }
+    let invalid = "GitHub 加速链接无效，请在代理设置中填写 HTTPS 加速前缀";
+    let url = url::Url::parse(value).map_err(|_| invalid)?;
+    let local = matches!(url.host_str(), Some("127.0.0.1" | "localhost" | "[::1]"));
+    if !(url.scheme() == "https" || url.scheme() == "http" && local)
+        || !value
+            .split_once("://")
+            .is_some_and(|(_, rest)| !rest.starts_with('/'))
+        || value.contains(['\\', '?', '#'])
+        || value.contains(char::is_whitespace)
+        || !url.username().is_empty()
+        || url.password().is_some()
+    {
+        return Err(invalid.into());
+    }
+    Ok(format!("{}/", url.as_str().trim_end_matches('/')))
+}
+
+fn github_get(client: &reqwest::Client, prefix: &str, url: &str) -> reqwest::RequestBuilder {
+    client
+        .get(format!("{prefix}{url}"))
+        .header(USER_AGENT, format!("BiuBiu/{}", env!("CARGO_PKG_VERSION")))
+}
 
 #[derive(Debug, Default)]
 pub struct UpdaterState {
@@ -129,7 +164,7 @@ struct GithubAsset {
 }
 
 pub async fn check_for_updates(state: &AppState) -> CheckAppUpdateResult {
-    match fetch_latest_release(state).await {
+    match fetch_latest_release(&state.storage, &state.http.plain_client()).await {
         Ok(Some(release)) => {
             let latest_clean = release.tag_name.trim().trim_start_matches('v').to_string();
             let is_newer = Version::parse(&latest_clean).is_ok_and(|v| {
@@ -190,29 +225,52 @@ pub async fn check_for_updates(state: &AppState) -> CheckAppUpdateResult {
     }
 }
 
-async fn fetch_latest_release(state: &AppState) -> Result<Option<GithubRelease>, String> {
-    let resp = state
-        .http
-        .plain_client()
-        .get(GITHUB_RELEASES_URL)
-        .header(USER_AGENT, format!("BiuBiu/{}", env!("CARGO_PKG_VERSION")))
+async fn fetch_latest_release(
+    storage: &StorageManager,
+    client: &reqwest::Client,
+) -> Result<Option<GithubRelease>, String> {
+    let prefix = github_prefix(storage)?;
+    let resp = github_get(client, &prefix, GITHUB_RELEASES_URL)
         .header(ACCEPT, "application/vnd.github+json")
         .timeout(Duration::from_secs(15))
         .send()
         .await
-        .map_err(|e| format!("无法获取更新信息: {e}"))?;
+        .map_err(|e| format!("无法获取更新信息: {}", e.without_url()))?;
 
-    if resp.status().as_u16() == 404 {
+    if resp.status().as_u16() == 404 && prefix.is_empty() {
         return Ok(None);
     }
     if !resp.status().is_success() {
-        return Err(format!("GitHub API 返回 HTTP {}", resp.status().as_u16()));
+        let status = resp.status().as_u16();
+        return Err(if prefix.is_empty() {
+            format!("GitHub API 返回 HTTP {status}")
+        } else {
+            format!("GitHub 加速服务返回 HTTP {status}，请确认加速链接支持 GitHub API")
+        });
     }
 
-    let release: GithubRelease = resp
-        .json()
-        .await
-        .map_err(|e| format!("解析发布信息失败: {e}"))?;
+    let mut release: GithubRelease = resp.json().await.map_err(|e| {
+        if prefix.is_empty() {
+            format!("解析发布信息失败: {e}")
+        } else {
+            "无法解析更新信息，请确认加速链接支持 GitHub API".to_string()
+        }
+    })?;
+    if github_prefix(storage)? != prefix {
+        return Err("GitHub 加速链接已变更，请重新检查更新".into());
+    }
+    if !prefix.is_empty() {
+        // Some accelerators also rewrite browser_download_url in the JSON.
+        for asset in &mut release.assets {
+            if asset
+                .browser_download_url
+                .strip_prefix(&prefix)
+                .is_some_and(|url| url.starts_with(GITHUB_DOWNLOAD_BASE))
+            {
+                asset.browser_download_url.drain(..prefix.len());
+            }
+        }
+    }
     Ok((!release.draft && !release.prerelease).then_some(release))
 }
 
@@ -277,9 +335,7 @@ fn verified_digest(asset: &GithubAsset) -> Result<&str, String> {
             .name
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
-        || !asset
-            .browser_download_url
-            .starts_with("https://github.com/Hit-Mickey/biubiu/releases/download/")
+        || !asset.browser_download_url.starts_with(GITHUB_DOWNLOAD_BASE)
     {
         return Err("安装包地址无效".into());
     }
@@ -419,14 +475,15 @@ async fn stream_installer(
     let expected = verified_digest(asset)?;
     let update_dir = dest.parent().ok_or("安装包路径无效")?;
 
-    let resp = state
-        .http
-        .plain_client()
-        .get(&asset.browser_download_url)
-        .header(USER_AGENT, format!("BiuBiu/{}", env!("CARGO_PKG_VERSION")))
-        .send()
-        .await
-        .map_err(|e| format!("下载更新失败: {e}"))?;
+    let prefix = github_prefix(&state.storage)?;
+    let resp = github_get(
+        &state.http.plain_client(),
+        &prefix,
+        &asset.browser_download_url,
+    )
+    .send()
+    .await
+    .map_err(|e| format!("下载更新失败: {}", e.without_url()))?;
 
     if !resp.status().is_success() {
         return Err(format!("下载更新返回 HTTP {}", resp.status().as_u16()));
@@ -525,6 +582,115 @@ mod tests {
             size: 4,
             digest: Some(format!("sha256:{}", hex::encode(Sha256::digest(b"test")))),
         }
+    }
+
+    fn set_prefix(db: &StorageManager, value: &str) {
+        db.store_set(
+            "app-settings",
+            serde_json::json!({"appSettings":{"githubProxyUrl":value}}),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn update_proxy_is_optional_and_rejects_invalid_or_unsafe_prefixes() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = StorageManager::new(dir.path().into()).unwrap();
+        let client = reqwest::Client::new();
+        let release_url = || {
+            github_get(&client, &github_prefix(&db).unwrap(), GITHUB_RELEASES_URL)
+                .build()
+                .unwrap()
+                .url()
+                .to_string()
+        };
+        assert_eq!(release_url(), GITHUB_RELEASES_URL);
+        for value in [
+            "https://mirror.example/proxy",
+            "  https://mirror.example/proxy/// ",
+        ] {
+            set_prefix(&db, value);
+            assert_eq!(
+                release_url(),
+                format!("https://mirror.example/proxy/{GITHUB_RELEASES_URL}")
+            );
+        }
+        set_prefix(&db, " ");
+        assert_eq!(release_url(), GITHUB_RELEASES_URL);
+        for invalid in [
+            "mirror.example",
+            "https://",
+            "file:///proxy",
+            "http://mirror.example",
+            "https://user:password@mirror.example",
+            "https://mirror.example/?url=",
+            "https://mirror.example/#hash",
+        ] {
+            set_prefix(&db, invalid);
+            assert!(github_prefix(&db).is_err(), "{invalid}");
+        }
+    }
+
+    #[tokio::test]
+    async fn update_proxy_routes_checks_and_downloads_without_rewriting_the_verified_origin() {
+        use axum::{routing::get, Json, Router};
+
+        let dir = tempfile::tempdir().unwrap();
+        let db = StorageManager::new(dir.path().into()).unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let prefix = format!("http://{}/proxy", listener.local_addr().unwrap());
+        set_prefix(&db, &prefix);
+        let expected = asset("BiuBiu_2.0.0_android.apk");
+        let download = &expected.browser_download_url;
+        let assets = [
+            download.clone(),
+            format!("{prefix}/{download}"),
+            format!("{prefix}/https://other.example/{}", expected.name),
+        ]
+        .map(|url| {
+            serde_json::json!({
+                "name": expected.name, "size": expected.size, "digest": expected.digest,
+                "browser_download_url": url
+            })
+        });
+        let manifest = serde_json::json!({
+            "tag_name":"v2.0.0", "draft":false, "prerelease":false, "assets": assets
+        });
+        let router = Router::new()
+            .route(
+                &format!("/proxy/{GITHUB_RELEASES_URL}"),
+                get(move || async move { Json(manifest) }),
+            )
+            .route(&format!("/proxy/{download}"), get(|| async { "test" }));
+        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let release = fetch_latest_release(&db, &client).await.unwrap().unwrap();
+        assert_eq!(release.assets[0], expected);
+        assert_eq!(release.assets[1], expected);
+        assert!(verified_digest(&release.assets[2]).is_err());
+        let data = github_get(
+            &client,
+            &github_prefix(&db).unwrap(),
+            &release.assets[1].browser_download_url,
+        )
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .bytes()
+        .await
+        .unwrap();
+        assert_eq!(
+            hex::encode(Sha256::digest(data)),
+            verified_digest(&expected).unwrap()
+        );
+        set_prefix(&db, &format!("{prefix}/unsupported"));
+        assert!(fetch_latest_release(&db, &client)
+            .await
+            .unwrap_err()
+            .contains("GitHub API"));
+        server.abort();
     }
 
     #[test]

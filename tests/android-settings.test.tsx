@@ -17,11 +17,9 @@ vi.mock("@/pages/settings/shortcut-settings", () => ({
 vi.mock("@/pages/settings/backup-panel", () => ({
   default: () => <div data-testid="backups-panel">数据备份内容</div>,
 }));
-vi.mock("@/pages/settings/proxy-settings", () => ({
-  default: () => <div data-testid="proxy-panel">代理设置内容</div>,
-}));
-
 import SettingsPage from "@/pages/settings";
+import { useAppUpdateStore } from "@/store/app-update";
+import { useSettings } from "@/store/settings";
 
 let host: HTMLDivElement;
 let root: Root;
@@ -32,6 +30,7 @@ const setPlatform = (platform: "android" | "windows") => {
     getPlatform: () => platform,
     getAppVersion: vi.fn().mockResolvedValue("2.0.0"),
     setProxySettings: vi.fn(),
+    setStore: vi.fn().mockResolvedValue(undefined),
   };
 };
 
@@ -107,7 +106,7 @@ describe("Android 设置页标签与横滑容器结构", () => {
     expect(panel?.parentElement).toBe(mainTabRow?.parentElement);
 
     await pressTab(tabs.find(tab => tab.textContent?.trim() === "代理设置"));
-    expect(host.querySelector('[data-testid="proxy-panel"]')).not.toBeNull();
+    expect(host.textContent).toContain("GitHub 加速链接");
 
     await pressTab(tabs.find(tab => tab.textContent?.trim() === "曲库与备份"));
     expect(host.querySelector('[data-testid="backups-panel"]')).not.toBeNull();
@@ -134,6 +133,40 @@ describe("Android 设置页标签与横滑容器结构", () => {
     expect(host.querySelector('[data-testid="backups-panel"]')).not.toBeNull();
     expect(host.querySelectorAll('[role="tablist"]')).toHaveLength(1);
   });
+
+  it.each(["android", "windows"] as const)(
+    "saves the GitHub prefix independently of the network proxy on %s",
+    async platform => {
+      setPlatform(platform);
+      await renderSettings();
+      const tabs = Array.from(host.querySelectorAll<HTMLElement>('[role="tab"]'));
+      await pressTab(tabs.find(tab => tab.textContent?.trim() === "代理设置"));
+      const input = host.querySelector<HTMLInputElement>('input[placeholder="https://mirror.example.com/"]')!;
+      const setValue = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!;
+      const edit = async (text: string) => {
+        await act(async () => {
+          input.focus();
+          setValue.call(input, text);
+          input.dispatchEvent(new Event("input", { bubbles: true }));
+        });
+        await act(async () => input.blur());
+      };
+      await act(async () => useAppUpdateStore.setState({ isUpdateAvailable: true, latestVersion: "9.0.0" }));
+      const prefix = "https://mirror.example.com/github/";
+      await edit(" " + prefix + " ");
+      expect(useSettings.getState().githubProxyUrl).toBe(prefix);
+      expect(window.electron.setStore).toHaveBeenCalledWith("app-settings", {
+        appSettings: expect.objectContaining({ githubProxyUrl: prefix }),
+      });
+      expect(useAppUpdateStore.getState().isUpdateAvailable).toBe(false);
+      await edit("not a link");
+      expect(host.textContent).toContain("链接未保存");
+      expect(useSettings.getState().githubProxyUrl).toBe(prefix);
+      await edit("");
+      expect(useSettings.getState().githubProxyUrl).toBe("");
+      expect(window.electron.setProxySettings).not.toHaveBeenCalled();
+    },
+  );
 
   it("scopes Android horizontal tab scroll rules to settings-tab-row/settings-tab-list without broad tablist override", () => {
     const css = fs.readFileSync(path.resolve(process.cwd(), "src/layout/android.css"), "utf8");

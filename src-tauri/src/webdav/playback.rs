@@ -207,6 +207,12 @@ impl Playback {
         }
     }
 
+    // A track switch cancels the old decoder, but the next decoder may claim
+    // the response already being prefetched. Only a real stop discards both.
+    pub fn cancel_active(&self) {
+        self.0.lock().active.cancel();
+    }
+
     // Called under the engine's generation lock, before spawning the new player.
     pub fn claim(&self, src: &str) -> Lease {
         let mut slots = self.0.lock();
